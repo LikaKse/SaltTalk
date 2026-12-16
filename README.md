@@ -309,6 +309,51 @@ Workflows находятся в `.github/workflows/` и рассчитаны н�
 
 ---
 
+## M4 — Android APK (подготовка EAS Build)
+
+В текущем окружении локальная сборка APK не выполнялась: есть Java 17 из Android Studio
+(`/Applications/Android Studio.app/Contents/jbr/Contents/Home`), но нет Android SDK
+(`ANDROID_HOME`/`ANDROID_SDK_ROOT` не заданы), `adb`, эмулятора и системного Gradle.
+Установка Android SDK — тяжёлая системная зависимость, поэтому выбран **EAS Build**
+(облачная сборка из managed-проекта Expo).
+
+### Что подготовлено
+
+- `mobile/eas.json` — профиль `preview`: `distribution: internal`, Android `buildType: apk`,
+  `EXPO_PUBLIC_API_URL=http://192.168.1.38:8081` (LAN IP Mac и опубликованный порт Nginx
+  из `scripts/deploy-local.sh`; при смене IP/порта значение нужно обновить и пересобрать APK).
+- `mobile/app.json`:
+  - application ID / package: `com.salttalk.mobile`, `versionCode: 1`, `versionName: 0.1.0`;
+  - плагин `expo-build-properties` с `android.usesCleartextTraffic: true` — разрешает
+    установленному APK обращаться к локальному backend по `http://` в LAN.
+- `mobile/package.json` — `eas-build-post-install` собирает workspace-пакеты
+  (`@salttalk/contracts`, `@salttalk/api-client`) перед Android-сборкой EAS.
+- `mobile/.env.example` — уточнён пример LAN-адреса через Nginx.
+
+### Ручные шаги для получения APK
+
+Требуется аккаунт Expo и согласование использования EAS Build (облачная сборка может
+расходовать бесплатную квоту/тариф); в этом окружении вход не выполнялся, сборка не
+запускалась.
+
+```bash
+cd ~/work/SaltTalk/mobile
+npx eas-cli login
+npx eas-cli init          # привязать проект к аккаунту Expo, записать projectId
+npx eas-cli build -p android --profile preview
+```
+
+EAS вернёт ссылку на скачивание APK. Установка на устройство: `adb install <file>.apk` или
+перенос файла на телефон. Телефон и Mac должны быть в одной Wi-Fi сети, а локальный стек
+(`./scripts/deploy-local.sh`) — запущен; проверять `http://192.168.1.38:8081/health` из
+браузера телефона. После установки проверить оба направления перевода, AI mock и
+отображение ошибки при недоступном backend (например, выключить Wi-Fi на телефоне).
+
+Альтернатива при установленном Android SDK: `npx expo prebuild -p android` и сборка через
+`mobile/android/gradlew` (потребуется Android SDK, JDK 17 и настройка подписи release-APK).
+
+---
+
 ## Статус M1 (сохранено)
 
 Реализовано:

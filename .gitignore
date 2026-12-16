@@ -20,6 +20,16 @@ mobile/.expo/
 .expo/
 *.tsbuildinfo
 
+# Mobile build artifacts and credentials
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+credentials.json
+
 # OS / editors
 .DS_Store
 .idea/

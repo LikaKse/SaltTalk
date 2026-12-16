@@ -10,13 +10,15 @@
     "web": "sh ../scripts/with-node.sh expo start --web",
     "typecheck": "sh ../scripts/with-node.sh tsc --noEmit",
     "export:web": "sh ../scripts/with-node.sh expo export --platform web --output-dir dist-web",
-    "export:android": "sh ../scripts/with-node.sh expo export --platform android --output-dir dist-android"
+    "export:android": "sh ../scripts/with-node.sh expo export --platform android --output-dir dist-android",
+    "eas-build-post-install": "cd .. && npm run build:packages"
   },
   "dependencies": {
     "@expo/metro-runtime": "~58.0.19",
     "@salttalk/api-client": "0.1.0",
     "@salttalk/contracts": "0.1.0",
     "expo": "~58.1.3",
+    "expo-build-properties": "~58.0.12",
     "expo-clipboard": "~58.0.4",
     "expo-status-bar": "~58.0.6",
     "react": "19.3.0",
