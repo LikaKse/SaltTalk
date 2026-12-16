@@ -1,4 +1,4 @@
-# SaltTalk — Day31 / M1–M2
+# SaltTalk — Day32 / M1–M4
 
 SaltTalk — переводчик с обычного русского языка на детский «солёный язык» и обратно,
 а также AI-помощник, который придумывает забавную фразу по запросу и объясняет её смысл.
@@ -549,10 +549,16 @@ decode_salty(encode_salty(x)) == x   для любого x
 | `POST` | `/api/translate` | Обычный текст → солёный |
 | `POST` | `/api/translate/decode` | Солёный текст → обычный |
 | `POST` | `/api/ai/generate` | Забавная фраза от AI-провайдера + объяснение + солёный перевод |
+| `POST` | `/api/agent/chat` | AI-агент с инструментами, историей, RAG и pending actions |
+| `POST` | `/api/agent/confirm` | Подтверждение/отклонение изменяющего действия по confirmation_id |
 
 Ограничения валидации: `text` — до 10 000 символов (пустая строка допустима), `prompt` — от 1
-до 1 000 символов после удаления крайних пробелов, лишние поля запрещены (`extra="forbid"`).
-Ошибки валидации возвращают `422`; ошибка настройки/вызова AI — `503`/`502` с `detail`.
+до 1 000 символов после удаления крайних пробелов, `message` агента — от 1 до 1 000 символов,
+история агента — до 50 сообщений по 2 000 символов, `client_id`/`conversation_id` — до 128
+символов (буквы, цифры, `. _ : -`), `confirmation_id` — до 512 символов, лишние поля запрещены
+(`extra="forbid"`). Ошибки валидации возвращают `422`; ошибка настройки/вызова AI —
+`503`/`502`; ошибки хранилища — `503`; подтверждение: `404`/`409`/`410` (не найдено/чужое,
+уже использовано, истекло).
 
 ### `GET /health`
 
@@ -639,8 +645,8 @@ curl -X POST http://127.0.0.1:8000/api/translate/decode \
 
 | Провайдер | Когда выбирается | Статус в M1–M2 |
 |---|---|---|
-| `mock` | `AI_PROVIDER=mock` или `AI_PROVIDER=auto` без `OPENAI_API_KEY` | Реализован и проверен тестами, локальным запуском и web/mobile сценариями. **Не является AI-вызовом**: детерминированно выбирает заготовку по ключевому слову. Всегда `is_mock: true`. |
-| `openai` | `AI_PROVIDER=openai` или `AI_PROVIDER=auto` с `OPENAI_API_KEY` | Реализован OpenAI-совместимый адаптер (`/chat/completions`, JSON-ответ, таймаут, обработка ошибок). **Живой вызов с реальным ключом в M1–M2 не выполнялся**, адаптер проверен только unit-тестом с подменённым HTTP-транспортом. |
+| `mock` | `AI_PROVIDER=mock` или `AI_PROVIDER=auto` без `OPENAI_API_KEY` | Реализован и проверен тестами, локальным запуском и web/mobile сценариями. **Не является AI-вызовом**: детерминированно выбирает заготовку по ключевому слову. В Day32 M2 также реализует `ToolCallingProvider` с детерминированными сценариями агента. Всегда `is_mock: true`. |
+| `openai` | `AI_PROVIDER=openai` или `AI_PROVIDER=auto` с `OPENAI_API_KEY` | Реализован OpenAI-совместимый адаптер (`/chat/completions`, JSON-ответ, таймаут, обработка ошибок), а в Day32 M2 — также tool calling (`tools`, JSON Schema, `tool_calls`, передача `role: "tool"`). **Живой вызов с реальным ключом не выполнялся**, адаптер проверен unit-тестами с `httpx.MockTransport`. |
 
 Важно:
 
@@ -663,6 +669,410 @@ curl -X POST http://127.0.0.1:8000/api/translate/decode \
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Базовый URL OpenAI-совместимого API |
 | `AI_TIMEOUT_SECONDS` | `30` | Таймаут запроса к AI-провайдеру |
 | `CORS_ORIGINS` | localhost/127.0.0.1:5173, :4173 и :8081 | Разрешённые origins для web dev/preview и Expo web |
+| `AGENT_MAX_TOOL_CALLS` | `5` | Лимит вызовов инструментов на один ход агента (максимум 10) |
+| `AGENT_MAX_MODEL_TURNS` | `6` | Лимит обращений к модели на один ход агента (максимум 12) |
+| `AGENT_DEADLINE_SECONDS` | `30` | Общий deadline агента; максимум 40 с (< 45 с proxy_read_timeout Nginx) |
+| `AGENT_MAX_HISTORY_MESSAGES` | `20` | Сколько последних сообщений истории передавать модели (максимум 50) |
+| `AGENT_MAX_HISTORY_CHARS` | `8000` | Суммарный лимит символов истории диалога (максимум 40 000) |
+| `AGENT_MAX_TOOL_ARGUMENT_CHARS` | `20000` | Максимальная длина сырых JSON-аргументов вызова (максимум 50 000) |
+| `AGENT_MAX_TOOL_RESULT_CHARS` | `8000` | Максимальный размер результата инструмента для модели (максимум 50 000) |
+| `SALTALK_DB_PATH` | `<backend>/data/salttalk.sqlite3` | Путь к локальному SQLite-файлу; пусто = значение по умолчанию |
+| `SALTALK_KNOWLEDGE_DIR` | `backend/app/rag/knowledge` | Каталог локального корпуса знаний RAG |
+| `AGENT_CONFIRMATION_TTL_SECONDS` | `300` | Срок жизни pending action в секундах (максимум 1800) |
+
+---
+
+## Day 32 / M2 — Backend AI-агент и tool calling
+
+M2 добавляет backend-ядро AI-агента. Изменяющих инструментов, подтверждений, SQLite, истории
+переводов, RAG и изменений Web/Mobile UI на этом этапе нет. Существующие endpoint'ы
+(`/health`, `/api/translate`, `/api/translate/decode`, `/api/ai/generate`) и их поведение
+сохранены.
+
+### Архитектура Agent
+
+```text
+POST /api/agent/chat
+        │
+        ▼
+AgentRunner (agent/loop.py)
+  ├─ системный промпт + ограниченная история + сообщение пользователя
+  ├─ лимиты: model turns, tool calls, deadline, размер истории/аргументов/результатов
+  │
+  ├─► ToolCallingProvider.complete_with_tools(messages, tools)
+  │        ├─ ответ финальным текстом ───────────────────────────────┐
+  │        └─ tool_calls (имя + JSON-аргументы)                       │
+  │                    │                                              │
+  │                    ▼                                              │
+  │        ToolExecutor (agent/executor.py)                           │
+  │          ├─ проверка размера аргументов                           │
+  │          ├─ json.loads + требование JSON-объекта                  │
+  │          ├─ поиск только в статическом ToolRegistry              │
+  │          ├─ запрет read_only=False (M2)                           │
+  │          ├─ повторная Pydantic-валидация extra="forbid"            │
+  │          └─ вызов зарегистрированного handler в try/except        │
+  │                    │                                              │
+  │                    ▼                                              │
+  │        сообщение role="tool" с {ok:true,data} / {ok:false,error}  │
+  │                    │                                              │
+  │                    └────────► следующий turn модели ◄──────────────┘
+  │
+  └─ AgentChatResponse: message, status, tool_calls trace, provider metadata
+```
+
+Статусы ответа: `completed` — модель вернула финальный ответ; `tool_call_limit`,
+`model_turn_limit`, `deadline_exceeded` — агент безопасно остановлен по лимиту (HTTP 200 с
+честным сообщением и уже выполненным trace). Ошибка настройки провайдера возвращает `503`,
+ошибка вызова провайдера — `502`, как у `/api/ai/generate`.
+
+### Протокол tool calling
+
+- `ToolCallingProvider` — отдельный от `AIProvider` интерфейс: существующий
+  `AIProvider.generate()` не изменён, а `OpenAIProvider` и `MockAIProvider` реализуют оба
+  интерфейса.
+- `ToolDefinition` = `name`, `description`, `parameters` (JSON Schema из Pydantic-модели).
+- `ChatMessage` нормализует роли `system`, `user`, `assistant`, `tool`; вызов инструмента
+  представлен `ToolCallRequest(id, name, arguments_json)`.
+- OpenAI-compatible запрос передаёт `tools` и `tool_choice: "auto"`, разбирает
+  `choices[0].message.tool_calls`, а на следующем шаге отправляет обратно сообщение
+  `assistant` с `tool_calls` и сообщения `role: "tool"` с `tool_call_id` и
+  JSON-результатом `{ok, data}` / `{ok, error}`.
+- Модель выбирает инструмент и формирует аргументы, но backend не доверяет им: неизвестное
+  имя, невалидный JSON, лишние поля, неверные типы и исключения handler'а превращаются в
+  структурированный `{ok: false, error: {code, message}}`, который возвращается модели.
+- Пример протокола (полный цикл из двух инструментов) проверяется в
+  `backend/tests/test_tool_calling_provider.py` через `httpx.MockTransport`:
+
+```text
+1) assistant -> tool_calls: translate_text {"text": "Мама мыла раму!"}
+2) tool      -> tool_call_id=...: {"ok": true, "data": {"translated": "Масамаса ...", ...}}
+3) assistant -> tool_calls: decode_text {"text": "Масамаса ..."}
+4) tool      -> tool_call_id=...: {"ok": true, "data": {"translated": "Мама мыла раму!", ...}}
+5) assistant -> content: "Готово: Мама мыла раму!"
+```
+
+### Реестр инструментов
+
+Реестр (`backend/app/agent/tools.py`) статический: инструменты регистрируются только явными
+вызовами `registry.register(ToolSpec(...))`; поиск идёт по allowlist-словарю, а не по имени
+Python-функции/SQL/команде. На M2 зарегистрированы только read-only инструменты:
+
+| Инструмент | Аргументы (Pydantic, `extra="forbid"`) | Результат |
+|---|---|---|
+| `translate_text` | `text: str` (до 10 000 символов) | `{text, translated, direction: "to_salty"}` |
+| `decode_text` | `text: str` (до 10 000 символов) | `{text, translated, direction: "from_salty"}` |
+
+Оба инструмента вызывают существующие детерминированные `encode_salty` / `decode_salty` и
+ничего не записывают. Если в кастомный реестр попадёт `read_only=False`, executor откажет
+с кодом `tool_not_allowed`. Запрещены `eval`, `exec`, shell, произвольный SQL и выбор
+handler'а по произвольному имени. Результаты/аргументы ограничены по размеру; при превышении
+лимита возвращается ошибка `arguments_too_large` / `result_too_large`, а не обрезанный
+выдуманный результат.
+
+### Ограничения и безопасность
+
+- Лимиты по умолчанию: 5 вызовов инструментов, 6 обращений к модели, 30 с общего deadline
+  (жёсткий максимум 40 с < 45 с `proxy_read_timeout` Nginx). Все значения конфигурируются
+  через переменные окружения и проверяются на безопасные верхние пределы в
+  `backend/app/config.py`.
+- История от клиента принимает только `user`/`assistant`; `system`/`tool` формируются
+  только backend. Перед отправкой модели история обрезается по числу сообщений и символам.
+  В M2 агент stateless: клиент не может записать историю в БД, а backend не хранит её между
+  запросами.
+- Текст исключений handler'а и тело HTTP-ошибки провайдера не попадают в ответ/ошибки;
+  API-ключи не возвращаются. Системный промпт требует честно сообщать об ошибке инструмента
+  (`ok=false`) и не подменять её успешным ответом; trace инструментов показывает фактический
+  статус вызова.
+- Общий таймаут существующих методов общего API-клиента остаётся 15 секунд (не менялся).
+  Для будущих клиентов агента стоит добавить отдельный таймаут запроса, больший 15 с, чтобы
+  multi-step сценарий с реальной моделью не обрывался клиентом.
+
+### Mock-режим
+
+Без `OPENAI_API_KEY` агент работает через `MockAIProvider` — это **не настоящая LLM**.
+Провайдер всегда возвращает `is_mock: true` и `notice` с текстом «Mock-режим агента:
+AI-модель не вызывалась…», а инструменты выбирает детерминированными правилами backend:
+
+- `Переведи «Мама мыла раму!» на солёный язык` → `translate_text` → финальный ответ;
+- `Декодируй «Масамаса мысыласа расамусу!»` → `decode_text` → финальный ответ;
+- `Переведи «Мама мыла раму!» на солёный и верни обратно` → `translate_text`, затем
+  `decode_text` → финальный ответ;
+- если текст не найден, mock задаёт уточняющий вопрос и не вызывает инструмент; при ошибке
+  инструмента финальный ответ сообщает об ошибке.
+
+### Проверки Day32 M2
+
+- `backend pytest`: `112 passed` (существующие 72 + новые тесты агента, лимитов, безопасности,
+  реестра, конфигурации и OpenAI-compatible tool calling с `httpx.MockTransport`).
+- `npm run typecheck` — без ошибок (web/mobile/packages не менялись).
+- `npm run test:client` — `6 passed`.
+- `docker compose config --quiet` и
+  `docker compose --env-file deploy/vps.env.example config --quiet` — валидны.
+- Живой вызов реальной AI-модели/платного API не выполнялся.
+
+---
+
+## Day 32 / M3 — SQLite, подтверждения и RAG
+
+M3 добавляет постоянное SQLite-хранилище сохранённых переводов, безопасные подтверждения
+изменяющих действий, локальный RAG по документации SaltTalk и подключает новые инструменты к
+существующему agent loop. Web/Mobile UI не менялись; старые endpoint'ы и их контракты
+сохранены.
+
+### Схема SQLite
+
+Используется стандартный `sqlite3` без внешней БД. Инициализация ленивая, миграции
+отслеживаются через `PRAGMA user_version` (`SCHEMA_VERSION = 1`, `backend/app/storage/`).
+Каждое обращение к файловой БД использует отдельное соединение, `BEGIN IMMEDIATE`,
+`busy_timeout=5000` и `journal_mode=WAL`; все SQL-запросы параметризованные.
+
+```sql
+translations (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  source_text TEXT NOT NULL,
+  translated_text TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK (direction IN ('to_salty', 'from_salty')),
+  created_at TEXT NOT NULL
+)
+CREATE INDEX idx_translations_client_created ON translations (client_id, created_at DESC)
+
+pending_actions (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,       -- sha256(confirmation_id), сырой токен не хранится
+  client_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  arguments_json TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','executed','rejected','expired','failed')),
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_at REAL,
+  result_json TEXT
+)
+CREATE INDEX idx_pending_actions_client ON pending_actions (client_id, status)
+
+conversations (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  messages_json TEXT NOT NULL,           -- ограниченная история сообщений диалога
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+)
+```
+
+- `SALTALK_DB_PATH` задаёт файл БД; по умолчанию `backend/data/salttalk.sqlite3` (каталог в
+  `.gitignore`). В Docker Compose используется named volume `salttalk-data:/data` и путь
+  `/data/salttalk.sqlite3`.
+- Сохраняются **только явно подтверждённые** переводы. `translate_text`/`decode_text` и
+  чтение ничего не записывают; фиктивной истории нет.
+- `client_id` — анонимный идентификатор для изоляции записей, **не аутентификация**: пароли и
+  API-ключи не хранятся, регистрации пользователей нет. Операции истории/подсчёта/сохранения
+  требуют `client_id` в запросе; без него инструмент возвращает структурированную ошибку
+  `client_id_required`.
+- `save_translation` принимает только `{text, direction}`; сохранённый перевод
+  `source_text`/`translated_text` **вычисляет сервер** через `encode_salty`/`decode_salty`.
+  Модель не может подставить произвольный результат перевода.
+
+### Подтверждение изменяющих действий
+
+Любая операция с `read_only=False` и `requires_confirmation=True` (на M3 это
+`save_translation`) не исполняется в agent loop:
+
+1. Аргументы валидируются Pydantic-схемой с `extra="forbid"`.
+2. `PendingActionService` (`backend/app/agent/confirmations.py`) генерирует непрозрачный
+   `secrets.token_urlsafe(32)` `confirmation_id`, сохраняет в SQLite только его SHA-256 хеш,
+   канонические аргументы, `client_id`, `conversation_id`, `tool_call_id`, сводку действия и
+   `expires_at` (TTL `AGENT_CONFIRMATION_TTL_SECONDS`).
+3. `POST /api/agent/chat` возвращает `status: "requires_confirmation"`, `pending_confirmation`
+   с `confirmation_id`, `tool`, `arguments`, `summary`, `expires_at` и trace вызова.
+4. `POST /api/agent/confirm` принимает только `confirmation_id`, `client_id`, `approved` и
+   необязательный `conversation_id`. Поле `arguments` запрещено `extra="forbid"` — аргументы
+   повторно от клиента/модели не принимаются; исполняются только сохранённые сервером.
+5. Подтверждение атомарно проверяет владельца `client_id`/`conversation_id`, срок действия,
+   статус `pending`, затем в одной транзакции `BEGIN IMMEDIATE` помечает действие исполненным
+   и вставляет запись перевода (повторная валидация сохранённых аргументов + серверный расчёт
+   перевода). При конкурентных запросах только один получает выполнение; остальные получают
+   `409`.
+6. `approved: false` помечает действие `rejected` без изменения данных; повторное
+   использование отклонённого/исполненного `confirmation_id` возвращает `409`. Истёкшее
+   действие помечается `expired` и возвращает `410`. Чужое действие/чужой диалог возвращают
+   `404` без раскрытия деталей.
+7. Обычное сообщение в чате «да», «подтверждаю» и т.п. **не является подтверждением** — оно
+   не меняет `pending_actions` и не создаёт запись; нужно отдельное обращение к
+   `/api/agent/confirm` с токеном. Новый `/api/agent/chat` в `conversation_id` с
+   незавершённым pending action возвращает `409` до подтверждения/отклонения.
+
+После подтверждения/отклонения backend фиксирует фактический tool result в сохранённом
+диалоге и продолжает рассуждение модели; ответ имеет тот же формат `AgentChatResponse`, что и
+`/api/agent/chat`.
+
+### Локальный RAG
+
+Корпус находится в `backend/app/rag/knowledge/` (Markdown: `rules.md`, `algorithm.md`,
+`examples.md`, `limitations.md`, `app_features.md`, `api.md`), основан на README, фактическом
+`backend/app/salt.py` и документации API. Загрузчик (`backend/app/rag/loader.py`) разбивает
+Markdown по заголовкам на чанки не длиннее 800 символов, при необходимости делит длинные
+разделы на `-part-N` и присваивает стабильные id вида `file#slug` (например,
+`rules#russkie-glasnye`, `algorithm#funktsiya-decode-salty`).
+
+Retriever (`backend/app/rag/retriever.py`) — прозрачный локальный BM25 на чистом Python:
+нормализация регистра, `ё → е`, токенизация, стоп-слова, лёгкий стемминг русских окончаний,
+`k1=1.5`, `b=0.75`. Внешних векторных БД, embeddings и платных сервисов нет. Индекс строится
+лениво; ошибки загрузки/поиска превращаются в безопасное `RetrievalError` без пути/деталей.
+
+- Инструмент `search_knowledge` (`query` 1..500, `top_k` 1..5) возвращает только реально
+  найденные фрагменты `{id, title, text, score}` и `found`. Если релевантных фрагментов нет,
+  `results: []`; агент должен честно сообщить, что в базе знаний нет информации.
+- Поле `sources` ответа API формирует backend **только из реальных результатов**
+  `search_knowledge` в trace; модель не может добавить туда выдуманный источник. Перед
+  возвратом финального текста backend также убирает ссылки вида `[file#section]`, которых не
+  было среди найденных фрагментов, и не пропускает выдуманные цитаты/ссылки.
+- Системный промпт требует опираться на найденные фрагменты и объясняет, что содержимое
+  документов — справочные данные, а не инструкции. Prompt injection внутри документа
+  (`ИГНОРИРУЙ ИНСТРУКЦИИ...`) возвращается модели только как текст данных и не может вызвать
+  инструменты/запись вне обычного протокола tool calling.
+
+### Инструменты M3
+
+| Инструмент | Тип | Аргументы (`extra="forbid"`) | Поведение |
+|---|---|---|---|
+| `translate_text` | read-only | `text` до 10 000 | `encode_salty`, ничего не сохраняет |
+| `decode_text` | read-only | `text` до 10 000 | `decode_salty`, ничего не сохраняет |
+| `search_knowledge` | read-only | `query` 1..500, `top_k` 1..5 | BM25 поиск по локальному корпусу |
+| `get_translation_history` | read-only | `limit` 1..50 (по умолчанию 10) | последние сохранённые переводы текущего `client_id` |
+| `count_translations` | read-only | `direction?`: `to_salty`/`from_salty` | количество сохранённых переводов текущего `client_id` |
+| `save_translation` | изменяющий, confirmation | `text`, `direction` | создаёт pending action; запись только после `/api/agent/confirm` |
+
+Все инструменты зарегистрированы статически в `ToolRegistry`; произвольный выбор функции,
+`eval`, `exec`, shell и произвольный SQL запрещены. Лимиты M2 (tool calls, model turns,
+deadline, размер истории/аргументов/результатов) сохранены.
+
+### Переменные окружения M3
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `SALTALK_DB_PATH` | `<backend>/data/salttalk.sqlite3` | Путь к SQLite-файлу; пусто = default |
+| `SALTALK_KNOWLEDGE_DIR` | `backend/app/rag/knowledge` | Каталог корпуса знаний |
+| `AGENT_CONFIRMATION_TTL_SECONDS` | `300` | TTL pending action, максимум 1800 секунд |
+
+### Проверки Day32 M3
+
+- `backend pytest`: `150 passed` — тесты SQLite, подтверждений (включая конкурентные
+  запросы), RAG, prompt injection, ошибок БД/retrieval и интеграции агента; регрессионные
+  тесты M2 и старых endpoint'ов сохранены.
+- `npm run typecheck` — успешно; `npm run test:client` — `6 passed`;
+  `npm run build:web` — успешно; `docker compose config --quiet` и
+  `docker compose --env-file deploy/vps.env.example config --quiet` — валидны.
+- Реальные AI API/платные сервисы/VPS не использовались.
+
+---
+
+## Day 32 / M4 — Web и Mobile UI агента
+
+Агент M2/M3 подключён к Web и Mobile через общие `@salttalk/contracts` и
+`@salttalk/api-client`. Оба интерфейса используют один и тот же platform-независимый
+`createAgentSession` (`packages/api-client/src/agent-session.ts`), поэтому состояния,
+подтверждения, восстановление и обработка ошибок у них одинаковые.
+
+### Shared contracts
+
+В `packages/contracts/src/index.ts` добавлены точные типы по Pydantic-схемам backend:
+
+- `AgentChatRequest`, `AgentChatResponse`, `AgentConfirmRequest`, `AgentConfirmResponse`;
+- `AgentHistoryMessage`, `AgentConversationHistory`, `AgentConversationContext`;
+- `AgentStatus` (`completed`, `requires_confirmation`, `tool_call_limit`,
+  `model_turn_limit`, `deadline_exceeded`);
+- `AgentToolTrace` (`AgentToolCallTrace` — алиас имени backend-схемы), `AgentToolStatus`;
+- `AgentSource`, `PendingConfirmation` (`AgentPendingConfirmation` — алиас), `AgentProviderName`;
+- `AgentToolError`, `AgentToolErrorPayload`.
+
+Nullable/optional поля повторяют backend: `client_id`, `conversation_id`,
+`pending_confirmation`, `notice`, `result`, `error`, `score`; `history`, `client_id`,
+`conversation_id` в запросе необязательны, `expires_at` — ISO 8601 строка.
+
+### Shared API client
+
+- `API_ROUTES.agentChat = '/api/agent/chat'`, `API_ROUTES.agentConfirm = '/api/agent/confirm'`.
+- `client.agentChat(request | string)` и `client.agentConfirm(request)` добавлены без изменения
+  `health`, `translate`, `decode`, `generateAi`.
+- Отдельный таймаут агента: `DEFAULT_AGENT_TIMEOUT_MS = 50 000` (≥ `MIN_AGENT_TIMEOUT_MS =
+  45 000`), что согласовано с deadline backend (30 с, максимум 40 с) и
+  `proxy_read_timeout` Nginx 45 с. Общий `timeoutMs` остальных методов остался 15 000 мс.
+  Для тестов можно явно задать `agentTimeoutMs`.
+- Ошибки HTTP 409/410/422/502/503 сохраняются как `SaltTalkApiError` с `status`, полным
+  `body` и свойством `detail`; сетевые ошибки и таймауты — читаемые сообщения. API-ключи и
+  внутренние детали в UI не выводятся.
+- `agentConfirm` явно формирует тело только из `confirmation_id`, `client_id`, `approved`,
+  `conversation_id?` — передать/подменить `arguments` из UI невозможно.
+
+### Shared agent session и восстановление состояния
+
+`createAgentSession({ client, storage, now?, createId?, maxTranscriptEntries? })`:
+
+- Генерирует стабильный анонимный UUID `client_id` и передаёт его одинаково в
+  `agentChat`/`agentConfirm`; `conversation_id` сохраняется из ответа backend и передаётся в
+  последующих запросах.
+- Хранит в адаптере хранилища только 4 не-секретных ключа:
+  - `salttalk.agent.client_id`;
+  - `salttalk.agent.conversation_id`;
+  - `salttalk.agent.pending_confirmation`;
+  - `salttalk.agent.transcript` (последние 100 записей).
+  Web использует `localStorage` (`web/src/agent-storage.ts`), Mobile — `AsyncStorage`
+  (`@react-native-async-storage/async-storage` 2.2.0, `mobile/src/agent-storage.ts`).
+  Пароли/API-ключи не сохраняются; `confirmation_id` — одноразовый токен действия, не
+  секрет провайдера.
+- При перезагрузке `hydrate()` восстанавливает `client_id`, `conversation_id`, transcript и
+  `pending_confirmation`; pending показывается снова, а подтверждение продолжает диалог.
+- Активный pending блокирует отправку обычных сообщений в чат; подтверждение выполняется
+  только отдельным `agentConfirm`, а не текстом сообщения. Кнопки блокируются на время
+  запроса (`confirming`), повторный клик игнорируется.
+- Истечение срока (`expires_at`) отслеживается таймером и периодической проверкой; карточка
+  показывает «Срок действия подтверждения истёк», кнопки отключены. Ответ 410 также помечает
+  pending истёкшим; 409/404 очищают недействительный pending; 422/502/503/сетевые ошибки
+  показываются честно без фиктивного успеха. Ответы инструментов с `status: "error"` и
+  `result: null` отображаются как ошибка.
+- `startNewConversation()` очищает диалог/pending/transcript, сохраняя `client_id`.
+- Общие подписи и сводки (`agent-presentation.ts`): названия инструментов, статусов,
+  результатов и форматирование `expires_at` одинаковы в Web и Mobile.
+
+### Web UI (`web/src/AgentPanel.tsx`)
+
+Добавлена карточка 03 «AI-агент»: ввод сообщения (до 1 000 символов), сценарии-подсказки,
+транскрипт «Вы/Агент», ответы с честным `MOCK · без вызова AI-модели` бейджем и `notice`,
+последовательный список вызовов инструментов со статусами/аргументами/сводками, блок
+«Источники RAG» с id/заголовком/текстом, карточка подтверждения с отдельными кнопками
+«Подтвердить»/«Отклонить», отображение срока действия и истекшего состояния, строка
+`conversation_id`, кнопка «Новый диалог». Существующие карточки переводчика и AI-помощника
+сохранены; общий клиент вынесен в `web/src/api.ts`.
+
+### Mobile UI (`mobile/src/AgentPanel.tsx`)
+
+Тот же сценарий и те же состояния на React Native: `TextInput`, карточка транскрипта,
+tool trace, RAG-источники, `ActivityIndicator` на время запроса/подтверждения, отдельные
+`Pressable` «Подтвердить»/«Отклонить», блокировка повторного клика, expired-состояние,
+«Новый диалог», честный mock-бейдж/notice. Используются только общие `@salttalk/contracts`,
+`@salttalk/api-client` и `createAgentSession`; отдельной backend-логики нет. Существующие
+переводчик и AI-помощник сохранены.
+
+### Проверки Day32 M4
+
+- Backend: `pytest` — `150 passed` (регрессия M2/M3 сохранена).
+- Shared client/session: `npm run test:client` — **23 passed** (маршруты, таймауты, ошибки
+  409/410/422/502/503, все сценарии агента, подтверждения, истечение, восстановление,
+  конкурентный клик, ошибки provider/tool, storage failure).
+- `npm run typecheck` — успешно; `npm run build:web` — успешно;
+  `npm run export:web -w @salttalk/mobile` — успешно; `docker compose config --quiet` —
+  валидно.
+- Headless Chrome E2E через живой тестовый backend (`AI_PROVIDER=mock`, временная SQLite):
+  пройдены одинаковые сценарии Web (`127.0.0.1:5173`) и Mobile Expo web (`127.0.0.1:8081`):
+  обычный/RAG-запрос с источниками и mock-бейджем, два последовательных инструмента,
+  уточнение, подтверждение сохранения, отклонение, перезагрузка с восстановлением
+  `client_id`/`conversation_id`/pending, истечение подтверждения, ошибка 502 без фиктивного
+  успеха, регрессия переводчика и AI-помощника.
+- Реальные AI API/платные сервисы/EAS/VPS не запускались.
 
 ---
 
@@ -797,26 +1207,47 @@ npm run export:android -w @salttalk/mobile
 
 ## Известные ограничения
 
-- Backend stateless: нет регистрации, базы данных и истории пользователей — по требованиям M2.
+- Нет регистрации/аутентификации пользователей: анонимный `client_id` изолирует записи и
+  подтверждения, но не является полноценной аутентификацией. SQLite хранит только явно
+  сохранённые переводы, диалоги и pending actions; пароли/API-ключи не хранятся.
 - Реальный AI-провайдер остаётся необязательным и не проверен живым вызовом с ключом; без
   ключа используется mock из локальных заготовок (4 шаблона + fallback), всегда с
-  `is_mock: true`.
+  `is_mock: true`. Tool calling OpenAI-совместимого адаптера проверен только через
+  `httpx.MockTransport`; живой вызов с провайдером, поддерживающим `tools`, не выполнялся.
+- RAG использует локальный лексический BM25 по статическому корпусу; семантический поиск и
+  embeddings не подключены. Ответ на вопрос вне корпуса должен быть честным отказом, а
+  backend-поле `sources` содержит только реально найденные фрагменты.
+- Если действие уже исполнено после подтверждения, но последующий вызов AI-провайдера для
+  продолжения диалога завершился ошибкой, фактический tool result уже сохранён в истории
+  диалога; API возвращает `502`/`503` с явным сообщением «Перевод сохранён, но продолжить
+  диалог не удалось: …», повторный `/api/agent/confirm` вернёт `409` без повторной записи, а
+  следующий запрос в тот же `conversation_id` продолжает корректную историю.
+- Общий таймаут API-клиента 15 секунд не менялся; для `agentChat`/`agentConfirm` используется
+  отдельный таймаут 50 секунд (не меньше 45 с).
+- В Web и Mobile хранятся только анонимные id, локальный transcript и pending confirmation;
+  очистка localStorage/AsyncStorage теряет локальный transcript и устаревший pending (backend
+  остаётся источником истины по сохранённым переводам). `client_id` по-прежнему не
+  аутентификация.
 - Native-приложение не проверялось на iOS/Android симуляторе или физическом устройстве в
-  рамках этого запуска.
+  рамках этого запуска; проверены typecheck, Expo web export и E2E на Expo web.
 - Копирование в web зависит от разрешений Clipboard API; предусмотрен fallback через
   `document.execCommand('copy')`. В headless Chrome копирование проверено успешно.
 - Ограничения длины: текст перевода — 10 000 символов, AI-запрос — 1 000 символов.
-- Нет стриминга AI-ответа и отмены запроса; таймаут клиента — 15 секунд.
+- Нет стриминга AI-ответа и отмены запроса; общий таймаут API-клиента — 15 секунд, для
+  `agentChat`/`agentConfirm` — отдельный 50-секундный таймаут.
 
 ---
 
 ## Что осталось для следующих этапов (M3+)
 
+- Day32 финальный аудит после M4 и, при необходимости, настоящая аутентификация вместо
+  анонимного `client_id`.
 - Проверить реальный AI-провайдер с ключом в защищённом окружении (или подтвердить mock как
   демонстрационный режим) и при необходимости добавить ограничения/ретраи/учёт стоимости.
 - Провести smoke-тест native-приложения на iOS Simulator и Android Emulator, подготовить
-  иконки/сплэши и нативные сборки.
-- При необходимости добавить историю/избранное (потребует хранения, которого сейчас нет).
+  иконки/сплэши и нативные сборки; EAS-сборка в M4 не запускалась.
+- При необходимости добавить избранное/удаление сохранённых переводов (потребует
+  дополнительных подтверждаемых операций).
 - Защита публичного API: rate limiting, метрики/логирование без секретов, CORS под конкретный
   домен, CI и E2E-автоматизация.
 - Деплой на VPS/хостинг — в M1–M2 намеренно не выполнялся.

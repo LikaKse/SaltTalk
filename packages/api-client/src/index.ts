@@ -1,10 +1,25 @@
 import {
   API_ROUTES,
+  type AgentChatRequest,
+  type AgentChatResponse,
+  type AgentConfirmRequest,
+  type AgentConfirmResponse,
   type AiGenerateRequest,
   type AiGenerateResponse,
   type HealthResponse,
   type TranslateResponse,
 } from '@salttalk/contracts';
+import { SaltTalkApiError } from './errors.js';
+
+export { SaltTalkApiError } from './errors.js';
+
+/**
+ * Отдельный таймаут агентских запросов.
+ * Backend deadline по умолчанию 30 с (максимум 40 с), Nginx proxy_read_timeout 45 с;
+ * поэтому клиент ждёт 50 с и не увеличивает таймаут остальных endpoint'ов (15 с).
+ */
+export const MIN_AGENT_TIMEOUT_MS = 45_000;
+export const DEFAULT_AGENT_TIMEOUT_MS = 50_000;
 
 /**
  * Минимальный структурный тип fetch, совместимый и с браузером, и с React Native.
@@ -35,6 +50,8 @@ export interface SaltTalkClientOptions {
   headers?: Record<string, string>;
   /** Таймаут запроса в миллисекундах, по умолчанию 15 000. */
   timeoutMs?: number;
+  /** Отдельный таймаут agentChat/agentConfirm; по умолчанию 50 000 (>= 45 000). */
+  agentTimeoutMs?: number;
 }
 
 export interface SaltTalkClient {
@@ -42,19 +59,8 @@ export interface SaltTalkClient {
   translate(text: string): Promise<TranslateResponse>;
   decode(text: string): Promise<TranslateResponse>;
   generateAi(request: AiGenerateRequest | string): Promise<AiGenerateResponse>;
-}
-
-export class SaltTalkApiError extends Error {
-  readonly status: number;
-  readonly body: unknown;
-
-  constructor(message: string, status: number, body: unknown) {
-    super(message);
-    this.name = 'SaltTalkApiError';
-    this.status = status;
-    this.body = body;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
+  agentChat(request: AgentChatRequest | string): Promise<AgentChatResponse>;
+  agentConfirm(request: AgentConfirmRequest): Promise<AgentConfirmResponse>;
 }
 
 function extractDetail(body: unknown): string | null {
@@ -104,11 +110,13 @@ export function createSaltTalkClient(options: SaltTalkClientOptions): SaltTalkCl
   const baseUrl = normalizeBaseUrl(options.baseUrl);
   const fetchImpl = options.fetch ?? getDefaultFetch();
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const agentTimeoutMs = options.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
   const defaultHeaders = options.headers ?? {};
 
   async function request<T>(
     path: string,
     init: { method: 'GET' | 'POST'; body?: unknown },
+    requestTimeoutMs: number = timeoutMs,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -124,13 +132,13 @@ export function createSaltTalkClient(options: SaltTalkClientOptions): SaltTalkCl
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    if (timeoutMs > 0) {
+    if (requestTimeoutMs > 0) {
       const controller = new AbortController();
       requestInit.signal = controller.signal;
       timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, timeoutMs);
+      }, requestTimeoutMs);
     }
 
     let response: FetchResponse;
@@ -138,7 +146,7 @@ export function createSaltTalkClient(options: SaltTalkClientOptions): SaltTalkCl
       response = await fetchImpl(`${baseUrl}${path}`, requestInit);
     } catch (error) {
       if (timedOut) {
-        throw new Error(`Запрос к SaltTalk API превысил таймаут ${timeoutMs} мс.`);
+        throw new Error(`Запрос к SaltTalk API превысил таймаут ${requestTimeoutMs} мс.`);
       }
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`Не удалось подключиться к SaltTalk API (${baseUrl}): ${reason}`);
@@ -192,5 +200,46 @@ export function createSaltTalkClient(options: SaltTalkClientOptions): SaltTalkCl
         body: payload,
       });
     },
+    agentChat(requestOrMessage: AgentChatRequest | string) {
+      const input: AgentChatRequest =
+        typeof requestOrMessage === 'string'
+          ? { message: requestOrMessage }
+          : requestOrMessage;
+      const payload: AgentChatRequest = { message: input.message };
+      if (input.history !== undefined) {
+        payload.history = input.history;
+      }
+      if (input.client_id !== undefined) {
+        payload.client_id = input.client_id;
+      }
+      if (input.conversation_id !== undefined) {
+        payload.conversation_id = input.conversation_id;
+      }
+      return request<AgentChatResponse>(
+        API_ROUTES.agentChat,
+        { method: 'POST', body: payload },
+        agentTimeoutMs,
+      );
+    },
+    agentConfirm(requestPayload: AgentConfirmRequest) {
+      // Явно передаём только разрешённые поля: аргументы pending action
+      // нельзя подменить или добавить через тело подтверждения.
+      const payload: AgentConfirmRequest = {
+        confirmation_id: requestPayload.confirmation_id,
+        client_id: requestPayload.client_id,
+        approved: requestPayload.approved,
+      };
+      if (requestPayload.conversation_id !== undefined) {
+        payload.conversation_id = requestPayload.conversation_id;
+      }
+      return request<AgentConfirmResponse>(
+        API_ROUTES.agentConfirm,
+        { method: 'POST', body: payload },
+        agentTimeoutMs,
+      );
+    },
   };
 }
+
+export * from './agent-session.js';
+export * from './agent-presentation.js';

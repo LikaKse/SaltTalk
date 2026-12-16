@@ -22,6 +22,7 @@ import type {
 } from '@salttalk/contracts';
 
 import { api } from './src/api';
+import { AgentPanel } from './src/AgentPanel';
 
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_PROMPT_LENGTH = 1_000;
@@ -272,7 +273,7 @@ export default function App() {
                   <Text style={styles.brandEmoji}>🧂</Text>
                 </View>
                 <View>
-                  <Text style={styles.eyebrow}>DAY31 · M2</Text>
+                  <Text style={styles.eyebrow}>DAY32 · M4</Text>
                   <Text style={styles.title}>SaltTalk</Text>
                 </View>
               </View>
@@ -650,9 +651,11 @@ export default function App() {
               ) : null}
             </View>
 
+            <AgentPanel />
+
             <Text style={styles.footer}>
-              SaltTalk · M2 · Детерминированный перевод работает без AI · ключи моделей — только
-              на backend
+              SaltTalk · Day32 · M4 · Детерминированный перевод работает без AI · ключи
+              моделей — только на backend
             </Text>
           </ScrollView>
         </KeyboardAvoidingView>

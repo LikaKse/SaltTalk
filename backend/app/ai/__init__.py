@@ -3,19 +3,36 @@
 from __future__ import annotations
 
 from ..config import Settings
-from .base import AINotConfiguredError, AIProvider, AIProviderError, GeneratedIdea
-from .mock import MOCK_NOTICE, MockAIProvider
+from .base import (
+    AINotConfiguredError,
+    AIProvider,
+    AIProviderError,
+    ChatMessage,
+    GeneratedIdea,
+    ToolCallingCompletion,
+    ToolCallingProvider,
+    ToolCallRequest,
+    ToolDefinition,
+)
+from .mock import MOCK_AGENT_NOTICE, MOCK_NOTICE, MockAIProvider
 from .openai_provider import OpenAIProvider
 
 __all__ = [
     "AINotConfiguredError",
     "AIProvider",
     "AIProviderError",
+    "ChatMessage",
     "GeneratedIdea",
+    "MOCK_AGENT_NOTICE",
     "MOCK_NOTICE",
     "MockAIProvider",
     "OpenAIProvider",
+    "ToolCallingCompletion",
+    "ToolCallingProvider",
+    "ToolCallRequest",
+    "ToolDefinition",
     "build_provider",
+    "build_tool_calling_provider",
 ]
 
 
@@ -43,3 +60,11 @@ def build_provider(settings: Settings) -> AIProvider:
         base_url=settings.openai_base_url,
         timeout_seconds=settings.ai_timeout_seconds,
     )
+
+
+def build_tool_calling_provider(settings: Settings) -> ToolCallingProvider:
+    """Создаёт провайдера с поддержкой tool calling по тем же настройкам."""
+    provider = build_provider(settings)
+    if not isinstance(provider, ToolCallingProvider):
+        raise RuntimeError("Провайдер не поддерживает tool calling.")
+    return provider

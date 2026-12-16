@@ -15,6 +15,18 @@ services:
       OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
       AI_TIMEOUT_SECONDS: "${AI_TIMEOUT_SECONDS:-30}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:8081,http://127.0.0.1:8081}"
+      AGENT_MAX_TOOL_CALLS: "${AGENT_MAX_TOOL_CALLS:-5}"
+      AGENT_MAX_MODEL_TURNS: "${AGENT_MAX_MODEL_TURNS:-6}"
+      AGENT_DEADLINE_SECONDS: "${AGENT_DEADLINE_SECONDS:-30}"
+      AGENT_MAX_HISTORY_MESSAGES: "${AGENT_MAX_HISTORY_MESSAGES:-20}"
+      AGENT_MAX_HISTORY_CHARS: "${AGENT_MAX_HISTORY_CHARS:-8000}"
+      AGENT_MAX_TOOL_ARGUMENT_CHARS: "${AGENT_MAX_TOOL_ARGUMENT_CHARS:-20000}"
+      AGENT_MAX_TOOL_RESULT_CHARS: "${AGENT_MAX_TOOL_RESULT_CHARS:-8000}"
+      SALTALK_DB_PATH: "${SALTALK_DB_PATH:-/data/salttalk.sqlite3}"
+      SALTALK_KNOWLEDGE_DIR: "${SALTALK_KNOWLEDGE_DIR:-}"
+      AGENT_CONFIRMATION_TTL_SECONDS: "${AGENT_CONFIRMATION_TTL_SECONDS:-300}"
+    volumes:
+      - salttalk-data:/data
     expose:
       - "8000"
     networks:
@@ -83,3 +95,6 @@ services:
 networks:
   salttalk:
     driver: bridge
+
+volumes:
+  salttalk-data:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,80 @@ class AIProviderError(RuntimeError):
 
 class AINotConfiguredError(AIProviderError):
     """Провайдер выбран, но не настроен (например, нет API-ключа)."""
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    """Описание инструмента для передачи модели в формате JSON Schema."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCallRequest:
+    """Вызов инструмента, выбранный моделью. Аргументы остаются сырой JSON-строкой."""
+
+    id: str
+    name: str
+    arguments_json: str
+
+
+ChatRole = Literal["system", "user", "assistant", "tool"]
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    """Нормализованное сообщение для tool-calling протокола."""
+
+    role: ChatRole
+    content: str | None = None
+    tool_calls: tuple[ToolCallRequest, ...] = ()
+    tool_call_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolCallingCompletion:
+    """Ответ модели: либо финальный текст, либо запрошенные вызовы инструментов."""
+
+    content: str | None
+    tool_calls: tuple[ToolCallRequest, ...] = ()
+
+
+class ToolCallingProvider(ABC):
+    """Провайдер, поддерживающий протокол вызова инструментов.
+
+    Не наследует AIProvider, чтобы не менять существующий интерфейс ``generate``
+    и не ломать провайдеры, которые умеют только генерировать фразы.
+    """
+
+    name: str
+    model: str
+    is_mock: bool
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def notice(self) -> str | None:
+        return None
+
+    @property
+    def agent_notice(self) -> str | None:
+        """Честное предупреждение именно для ответа агента."""
+        return self.notice
+
+    @abstractmethod
+    async def complete_with_tools(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolDefinition],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ToolCallingCompletion:
+        """Возвращает финальный ответ или вызовы инструментов с аргументами."""
 
 
 class AIProvider(ABC):

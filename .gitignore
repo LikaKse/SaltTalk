@@ -6,6 +6,7 @@
 
 # Python
 backend/.venv/
+backend/data/
 __pycache__/
 *.py[cod]
 .pytest_cache/

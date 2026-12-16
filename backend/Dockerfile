@@ -9,7 +9,9 @@ WORKDIR /app
 
 RUN groupadd --system salttalk \
     && useradd --system --gid salttalk --create-home --home-dir /home/salttalk \
-       --shell /usr/sbin/nologin salttalk
+       --shell /usr/sbin/nologin salttalk \
+    && mkdir -p /data \
+    && chown salttalk:salttalk /data
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt

@@ -1,0 +1,435 @@
+"""Ограниченный agent loop SaltTalk с read-only и подтверждаемыми инструментами."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from ..ai.base import (
+    AINotConfiguredError,
+    AIProviderError,
+    ChatMessage,
+    ToolCallingProvider,
+)
+from ..config import Settings
+from ..schemas import AgentHistoryMessage
+from ..storage import StorageError
+from .executor import (
+    MAX_TOOL_NAME_TRACE_CHARS,
+    PreparedToolCall,
+    ToolExecutor,
+    ToolOutcome,
+)
+from .prompts import AGENT_SYSTEM_PROMPT
+from .tools import SaveTranslationArgs, ToolRegistry
+from .types import PendingActionView, ToolContext
+
+AgentStatus = Literal[
+    "completed",
+    "requires_confirmation",
+    "tool_call_limit",
+    "model_turn_limit",
+    "deadline_exceeded",
+]
+
+_LIMIT_MESSAGES: dict[AgentStatus, str] = {
+    "requires_confirmation": "Действие требует подтверждения пользователя.",
+    "tool_call_limit": "Достигнут лимит вызовов инструментов. Запрос остановлен.",
+    "model_turn_limit": "Достигнут лимит обращений к модели. Запрос остановлен.",
+    "deadline_exceeded": "Превышен общий срок выполнения запроса агента.",
+}
+_SOURCE_CITATION_RE = re.compile(r"\[([A-Za-z0-9_-]+#[A-Za-z0-9_-]+)\]")
+_NO_CONFIRMED_SOURCES_MESSAGE = (
+    "В базе знаний SaltTalk нет подтверждённых источников для этого ответа."
+)
+
+
+def _collect_confirmed_source_ids(traces: Sequence[AgentToolTrace]) -> set[str]:
+    ids: set[str] = set()
+    for trace in traces:
+        if trace.tool != "search_knowledge" or trace.status != "ok":
+            continue
+        if not isinstance(trace.result, dict):
+            continue
+        results = trace.result.get("results")
+        if not isinstance(results, list):
+            continue
+        for item in results:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                ids.add(item["id"])
+    return ids
+
+
+def _sanitize_final_citations(
+    content: str,
+    traces: Sequence[AgentToolTrace],
+) -> str:
+    allowed = _collect_confirmed_source_ids(traces)
+
+    def replace(match: re.Match[str]) -> str:
+        return match.group(0) if match.group(1) in allowed else ""
+
+    sanitized = _SOURCE_CITATION_RE.sub(replace, content)
+    sanitized = re.sub(r"[ \t]{2,}", " ", sanitized).strip()
+    return sanitized or _NO_CONFIRMED_SOURCES_MESSAGE
+
+
+@dataclass(frozen=True)
+class AgentToolTrace:
+    call_id: str
+    tool: str
+    status: Literal["ok", "error", "pending_confirmation"]
+    arguments: dict[str, Any]
+    result: dict[str, Any] | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class AgentRunOutcome:
+    message: str
+    status: AgentStatus
+    tool_calls: tuple[AgentToolTrace, ...] = ()
+    pending_action: PendingActionView | None = None
+
+
+class AgentRunner:
+    """Исполняет один ход агента с жёсткими лимитами вызовов, ходов и времени."""
+
+    def __init__(
+        self,
+        *,
+        provider: ToolCallingProvider,
+        registry: ToolRegistry,
+        settings: Settings,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._provider = provider
+        self._registry = registry
+        self._settings = settings
+        self._clock = clock
+        self._executor = ToolExecutor(
+            registry,
+            max_argument_chars=settings.agent_max_tool_argument_chars,
+            max_result_chars=settings.agent_max_tool_result_chars,
+        )
+
+    async def run(
+        self,
+        message: str,
+        history: Sequence[AgentHistoryMessage] = (),
+        *,
+        context: ToolContext | None = None,
+    ) -> AgentRunOutcome:
+        messages = self.build_messages(message, history)
+        return await self.run_messages(messages, context=context)
+
+    def build_messages(
+        self,
+        message: str,
+        history: Sequence[AgentHistoryMessage] = (),
+    ) -> list[ChatMessage]:
+        return self._build_messages(message, history)
+
+    async def run_messages(
+        self,
+        messages: list[ChatMessage],
+        *,
+        context: ToolContext | None = None,
+    ) -> AgentRunOutcome:
+        """Продолжает рассуждение по переданному списку сообщений (мутирует его)."""
+        resolved_context = context or ToolContext()
+        deadline = self._clock() + self._settings.agent_deadline_seconds
+        tool_definitions = self._registry.definitions()
+        traces: list[AgentToolTrace] = []
+        tool_calls_used = 0
+        model_turns = 0
+
+        while True:
+            if model_turns >= self._settings.agent_max_model_turns:
+                return self._limit_outcome("model_turn_limit", traces)
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return self._limit_outcome("deadline_exceeded", traces)
+
+            model_turns += 1
+            try:
+                completion = await self._provider.complete_with_tools(
+                    messages,
+                    tool_definitions,
+                    timeout_seconds=remaining,
+                )
+            except (AINotConfiguredError, AIProviderError):
+                raise
+            except Exception as exc:
+                raise AIProviderError("AI-провайдер вернул ошибку.") from exc
+
+            if self._clock() >= deadline:
+                return self._limit_outcome("deadline_exceeded", traces)
+
+            requested_calls = tuple(completion.tool_calls)
+            if requested_calls:
+                if tool_calls_used + len(requested_calls) > self._settings.agent_max_tool_calls:
+                    return self._limit_outcome("tool_call_limit", traces)
+
+                processed: list[
+                    tuple[
+                        PreparedToolCall,
+                        ToolOutcome | None,
+                        PendingActionView | None,
+                    ]
+                ] = []
+                pending_view: PendingActionView | None = None
+                deadline_hit = False
+
+                for call in requested_calls:
+                    if self._clock() >= deadline:
+                        deadline_hit = True
+                        break
+                    prepared = self._executor.prepare(call)
+                    if prepared.error is not None:
+                        processed.append((prepared, prepared.error, None))
+                        continue
+                    spec = prepared.spec
+                    if spec is None:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="unknown_tool",
+                                    error_message="Инструмент не зарегистрирован.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+                    if spec.read_only:
+                        outcome = self._executor.execute_prepared(
+                            prepared,
+                            resolved_context,
+                        )
+                        processed.append((prepared, outcome, None))
+                        continue
+
+                    if not spec.requires_confirmation:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="tool_not_allowed",
+                                    error_message=(
+                                        "Изменяющие инструменты на этом этапе не поддерживаются."
+                                    ),
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+
+                    if not resolved_context.client_id:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="client_id_required",
+                                    error_message="Для сохранения нужен client_id.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+                    if not resolved_context.conversation_id:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="conversation_id_required",
+                                    error_message="Для сохранения нужен conversation_id.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+
+                    pending_service = resolved_context.pending_service
+                    if pending_service is None:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="confirmation_unavailable",
+                                    error_message="Подтверждение действий недоступно.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+
+                    validated = prepared.validated
+                    if not isinstance(validated, SaveTranslationArgs):
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="tool_not_allowed",
+                                    error_message="Изменяющий инструмент не поддерживается.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+                    try:
+                        pending_view = pending_service.create_save_translation_action(
+                            client_id=resolved_context.client_id,
+                            conversation_id=resolved_context.conversation_id,
+                            tool_call_id=call.id,
+                            args=validated,
+                        )
+                    except StorageError:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="storage_error",
+                                    error_message="Ошибка хранилища.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+                    except Exception:
+                        processed.append(
+                            (
+                                prepared,
+                                ToolOutcome(
+                                    ok=False,
+                                    arguments=prepared.arguments,
+                                    error_code="tool_execution_error",
+                                    error_message="Ошибка выполнения инструмента.",
+                                ),
+                                None,
+                            )
+                        )
+                        continue
+                    processed.append((prepared, None, pending_view))
+                    break
+
+                if processed:
+                    messages.append(
+                        ChatMessage(
+                            role="assistant",
+                            content=completion.content,
+                            tool_calls=tuple(item[0].call for item in processed),
+                        )
+                    )
+                for prepared, outcome, pending_action in processed:
+                    call = prepared.call
+                    tool_calls_used += 1
+                    if pending_action is not None:
+                        traces.append(
+                            AgentToolTrace(
+                                call_id=call.id[:MAX_TOOL_NAME_TRACE_CHARS],
+                                tool=call.name[:MAX_TOOL_NAME_TRACE_CHARS],
+                                status="pending_confirmation",
+                                arguments=prepared.arguments,
+                                result=None,
+                                error=None,
+                            )
+                        )
+                        return AgentRunOutcome(
+                            message=_LIMIT_MESSAGES["requires_confirmation"],
+                            status="requires_confirmation",
+                            tool_calls=tuple(traces),
+                            pending_action=pending_action,
+                        )
+                    if outcome is None:
+                        continue
+                    payload = outcome.to_model_payload()
+                    tool_content = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    messages.append(
+                        ChatMessage(
+                            role="tool",
+                            content=tool_content,
+                            tool_call_id=call.id,
+                        )
+                    )
+                    traces.append(
+                        AgentToolTrace(
+                            call_id=call.id[:MAX_TOOL_NAME_TRACE_CHARS],
+                            tool=call.name[:MAX_TOOL_NAME_TRACE_CHARS],
+                            status="ok" if outcome.ok else "error",
+                            arguments=outcome.arguments,
+                            result=outcome.data if outcome.ok else None,
+                            error=None if outcome.ok else outcome.error_message,
+                        )
+                    )
+
+                if deadline_hit:
+                    return self._limit_outcome("deadline_exceeded", traces)
+                continue
+
+            final_content = (completion.content or "").strip()
+            if not final_content:
+                raise AIProviderError("AI-провайдер вернул пустой ответ.")
+            final_content = _sanitize_final_citations(final_content, traces)
+            messages.append(ChatMessage(role="assistant", content=final_content))
+            return AgentRunOutcome(
+                message=final_content,
+                status="completed",
+                tool_calls=tuple(traces),
+            )
+
+    def _build_messages(
+        self,
+        message: str,
+        history: Sequence[AgentHistoryMessage],
+    ) -> list[ChatMessage]:
+        messages = [ChatMessage(role="system", content=AGENT_SYSTEM_PROMPT)]
+        max_count = self._settings.agent_max_history_messages
+        max_chars = self._settings.agent_max_history_chars
+        selected: list[AgentHistoryMessage] = []
+        total_chars = 0
+        for item in reversed(history):
+            if len(selected) >= max_count:
+                break
+            if total_chars + len(item.content) > max_chars:
+                break
+            selected.append(item)
+            total_chars += len(item.content)
+        selected.reverse()
+        for item in selected:
+            messages.append(ChatMessage(role=item.role, content=item.content))
+        messages.append(ChatMessage(role="user", content=message))
+        return messages
+
+    def _limit_outcome(
+        self,
+        status: AgentStatus,
+        traces: list[AgentToolTrace],
+    ) -> AgentRunOutcome:
+        return AgentRunOutcome(
+            message=_LIMIT_MESSAGES[status],
+            status=status,
+            tool_calls=tuple(traces),
+        )

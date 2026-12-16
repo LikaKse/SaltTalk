@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 
-import { createSaltTalkClient } from '@salttalk/api-client';
 import type {
   AiGenerateResponse,
   HealthResponse,
   TranslationDirection,
 } from '@salttalk/contracts';
 
+import { api } from './api';
+import { AgentPanel } from './AgentPanel';
 import { copyToClipboard } from './clipboard';
-
-const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
-const API_URL =
-  configuredApiUrl || (import.meta.env.PROD ? window.location.origin : 'http://localhost:8000');
-const api = createSaltTalkClient({ baseUrl: API_URL });
 
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_PROMPT_LENGTH = 1_000;
@@ -261,7 +257,7 @@ export function App() {
             🧂
           </span>
           <div>
-            <p className="eyebrow">Day31 · M2</p>
+            <p className="eyebrow">Day32 · M4</p>
             <h1>SaltTalk</h1>
           </div>
         </div>
@@ -574,6 +570,8 @@ export function App() {
               </div>
             )}
           </section>
+
+          <AgentPanel />
         </div>
 
         {copyFailed && (
@@ -584,7 +582,7 @@ export function App() {
       </main>
 
       <footer className="footer">
-        <span>SaltTalk · M2</span>
+        <span>SaltTalk · Day32 · M4</span>
         <span>Детерминированный перевод работает без AI · ключи моделей — только на backend</span>
       </footer>
     </div>

@@ -73,8 +73,14 @@ TLS в этом варианте можно добавить отдельным 
 - `VITE_API_URL` оставляйте пустым для same-origin через Nginx; web будет обращаться к API
   по origin, с которого открыт сайт. `VITE_API_URL` — build-time аргумент, после изменения
   нужна пересборка (`docker compose build web`).
-- Backend stateless, базы данных и volume'ов нет; при пересоздании контейнеров данные не
-  теряются, потому что их хранение не предусмотрено.
+- Backend хранит сохранённые переводы, диалоги и pending actions в SQLite.
+  В `docker-compose.yml` используется named volume `salttalk-data:/data`,
+  `SALTALK_DB_PATH=/data/salttalk.sqlite3`. Данные переживают пересоздание контейнера
+  (`docker compose up -d --build`), но удаляются при `docker compose down -v` или ручном
+  удалении volume. При необходимости делайте резервную копию файла БД из volume
+  (`salttalk-data`) до обновлений/удаления.
+- Анонимный `client_id` не является аутентификацией; не публикуйте API без внешней защиты,
+  если история переводов должна быть приватной.
 - Проверка после обновления: `curl -fsS http://127.0.0.1:${HTTP_PORT}/health` и
   `curl -fsS -X POST http://127.0.0.1:${HTTP_PORT}/api/translate -H 'Content-Type: application/json' -d '{"text":"мама"}'`.
 - Локальный `scripts/deploy-local.sh` — только для Mac/Linux в локальной сети; на VPS
