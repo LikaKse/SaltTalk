@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+**/.env
+**/.env.*
+**/node_modules
+**/dist
+**/dist-*
+**/.expo
+backend/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+README.md
+deploy
+docker-compose.yml

@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "SaltTalk",
+    "slug": "salttalk",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "salttalk",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.salttalk.mobile"
+    },
+    "android": {
+      "package": "com.salttalk.mobile"
+    },
+    "web": {
+      "bundler": "metro"
+    }
+  }
+}

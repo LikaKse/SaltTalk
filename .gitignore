@@ -1,0 +1,26 @@
+# secrets / local env
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Python
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / JS
+node_modules/
+dist/
+web/dist/
+mobile/dist/
+mobile/dist-*/
+mobile/.expo/
+.expo/
+*.tsbuildinfo
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

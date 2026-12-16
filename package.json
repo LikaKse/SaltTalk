@@ -1,0 +1,27 @@
+{
+  "name": "salttalk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SaltTalk — переводчик на детский солёный язык: monorepo backend + web + mobile",
+  "workspaces": [
+    "packages/*",
+    "web",
+    "mobile"
+  ],
+  "scripts": {
+    "build:packages": "sh scripts/with-node.sh npm run build -w @salttalk/contracts && sh scripts/with-node.sh npm run build -w @salttalk/api-client",
+    "build:web": "sh scripts/with-node.sh npm run build:packages && sh scripts/with-node.sh npm run build -w @salttalk/web",
+    "typecheck": "sh scripts/with-node.sh npm run build:packages && sh scripts/with-node.sh npm run typecheck -w @salttalk/web && sh scripts/with-node.sh npm run typecheck -w @salttalk/mobile",
+    "test": "sh scripts/with-node.sh npm run test:backend && sh scripts/with-node.sh npm run test:client",
+    "test:client": "sh scripts/with-node.sh npm run build:packages && sh scripts/with-node.sh npm run test -w @salttalk/api-client",
+    "test:backend": "cd backend && .venv/bin/python -m pytest",
+    "dev:web": "sh scripts/with-node.sh npm run build:packages && sh scripts/with-node.sh npm run dev -w @salttalk/web",
+    "dev:mobile": "sh scripts/with-node.sh npm run build:packages && sh scripts/with-node.sh npm run start -w @salttalk/mobile"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

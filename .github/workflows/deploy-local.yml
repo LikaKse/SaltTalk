@@ -1,0 +1,43 @@
+name: Deploy local (self-hosted Mac)
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salttalk-local-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-local:
+    name: Deploy SaltTalk on local Mac
+    # Defense in depth: only a real push to main, never a pull request.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, salttalk-local]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          clean: true
+          fetch-depth: 1
+
+      - name: Verify trusted push to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_EVENT_NAME}" = "push"
+          test "${GITHUB_REF}" = "refs/heads/main"
+          echo "Deploying commit ${GITHUB_SHA} from main"
+
+      - name: Deploy via scripts/deploy-local.sh
+        shell: bash
+        env:
+          # Optional non-secret repository variable; empty means auto-detect LAN IP.
+          LAN_IP: ${{ vars.SALTALK_LAN_IP }}
+        run: ./scripts/deploy-local.sh

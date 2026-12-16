@@ -1,0 +1,25 @@
+{
+  "name": "@salttalk/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "sh ../scripts/with-node.sh vite",
+    "build": "sh ../scripts/with-node.sh tsc --noEmit && sh ../scripts/with-node.sh vite build",
+    "preview": "sh ../scripts/with-node.sh vite preview",
+    "typecheck": "sh ../scripts/with-node.sh tsc --noEmit"
+  },
+  "dependencies": {
+    "@salttalk/api-client": "0.1.0",
+    "@salttalk/contracts": "0.1.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.3"
+  }
+}
