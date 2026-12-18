@@ -184,6 +184,208 @@
           "options": { "excludeByName": {} }
         }
       ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Cache hits / misses",
+      "description": "Попадания и промахи SQLite-кэша AI-ответов (salttalk_cache_hits_total / salttalk_cache_misses_total), включая agent_chat и ai_generate. Ошибки и побочные операции не кэшируются.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Нет данных: обращений к кэшу ещё не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cache) (increase(salttalk_cache_hits_total[$__rate_interval]))",
+          "legendFormat": "hits {{cache}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (cache) (increase(salttalk_cache_misses_total[$__rate_interval]))",
+          "legendFormat": "misses {{cache}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Cache hit ratio",
+      "description": "Доля попаданий в кэш среди всех обращений к кэшу за период; при отсутствии обращений линия не строится.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "noValue": "Нет данных: обращений к кэшу ещё не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(salttalk_cache_hits_total[$__rate_interval])) / clamp_min(sum(rate(salttalk_cache_hits_total[$__rate_interval])) + sum(rate(salttalk_cache_misses_total[$__rate_interval])), 1e-9)) and ((sum(rate(salttalk_cache_hits_total[$__rate_interval])) + sum(rate(salttalk_cache_misses_total[$__rate_interval]))) > 0)",
+          "legendFormat": "hit ratio"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Лимиты и дневной бюджет",
+      "description": "Отклонения запросов пользовательским лимитом (salttalk_rate_limit_rejections_total) и дневным бюджетом сервиса (salttalk_budget_limit_rejections_total).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Нет данных: отказов по лимитам и бюджету не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(salttalk_rate_limit_rejections_total[$__rate_interval]))",
+          "legendFormat": "rate limit rejections"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(salttalk_budget_limit_rejections_total[$__rate_interval]))",
+          "legendFormat": "budget rejections"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Надёжность AI-провайдера",
+      "description": "Ошибки и таймауты AI-провайдера (salttalk_provider_errors_total, salttalk_provider_timeout_total). Повторы также видны на панели «Повторные попытки».",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Нет данных: ошибок и таймаутов провайдера не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (error_type) (increase(salttalk_provider_errors_total[$__rate_interval]))",
+          "legendFormat": "errors {{error_type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(salttalk_provider_timeout_total[$__rate_interval]))",
+          "legendFormat": "timeouts"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Активные AI-вызовы и очередь",
+      "description": "Текущее число активных AI-запросов и ожидающих в ограниченной очереди (salttalk_ai_active_calls, salttalk_ai_queue_depth).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Нет данных: AI-вызовов ещё не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "salttalk_ai_active_calls",
+          "legendFormat": "active AI calls"
+        },
+        {
+          "refId": "B",
+          "expr": "salttalk_ai_queue_depth",
+          "legendFormat": "queue depth"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Отказы очереди AI-вызовов",
+      "description": "Запросы, отклонённые из-за переполнения очереди (reason=full) или таймаута ожидания (reason=timeout).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "salttalk-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Нет данных: отказов очереди не было"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (increase(salttalk_ai_queue_rejections_total[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
     }
   ],
   "refresh": "30s",
@@ -195,5 +397,5 @@
   "timezone": "browser",
   "title": "SaltTalk — Agent Observer",
   "uid": "salttalk-agent-observer",
-  "version": 2
+  "version": 3
 }

@@ -126,6 +126,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "openai_api_key": None,
         "database_path": str(tmp_path / "salttalk.sqlite3"),
         "knowledge_dir": str(DEFAULT_KNOWLEDGE_DIR),
+        "cache_enabled": False,
+        "user_rate_limit_requests": 0,
     }
     values.update(overrides)
     return Settings(**values)

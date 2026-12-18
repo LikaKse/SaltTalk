@@ -27,7 +27,8 @@ MOCK_NOTICE = (
 )
 MOCK_AGENT_NOTICE = (
     "Mock-режим агента: AI-модель не вызывалась. Инструменты выбраны "
-    "детерминированными правилами backend; API-ключ не требуется."
+    "детерминированными правилами backend; API-ключ не требуется. "
+    "Реальные токены и стоимость неизвестны."
 )
 
 # (ключевые слова, обычная фраза, объяснение смысла)
@@ -185,6 +186,9 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
     name = "mock"
     model = "mock-salt-v1"
     is_mock = True
+
+    def __init__(self, model: str = "mock-salt-v1") -> None:
+        self.model = model
 
     @property
     def notice(self) -> str:

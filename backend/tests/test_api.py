@@ -12,7 +12,7 @@ from app.salt import decode_salty, encode_salty
 
 @pytest.fixture
 def client() -> TestClient:
-    settings = Settings(ai_provider="mock", openai_api_key=None)
+    settings = Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as test_client:
         yield test_client
 
@@ -149,7 +149,7 @@ def test_ai_generate_validation_errors(client: TestClient, payload: dict[str, ob
 
 
 def test_explicit_openai_without_key_returns_503_not_mock() -> None:
-    settings = Settings(ai_provider="openai", openai_api_key=None)
+    settings = Settings(ai_provider="openai", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as test_client:
         health = test_client.get("/health")
         assert health.status_code == 200
@@ -168,7 +168,7 @@ def test_explicit_openai_without_key_returns_503_not_mock() -> None:
 
 
 def test_auto_provider_uses_mock_without_key() -> None:
-    settings = Settings(ai_provider="auto", openai_api_key=None)
+    settings = Settings(ai_provider="auto", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as test_client:
         body = test_client.get("/health").json()
         assert body["ai"]["provider"] == "mock"
@@ -176,7 +176,7 @@ def test_auto_provider_uses_mock_without_key() -> None:
 
 
 def test_auto_provider_selects_openai_when_key_is_present() -> None:
-    settings = Settings(ai_provider="auto", openai_api_key="test-key-not-used")
+    settings = Settings(ai_provider="auto", openai_api_key="test-key-not-used", cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as test_client:
         body = test_client.get("/health").json()
         assert body["status"] == "ok"
@@ -198,7 +198,7 @@ def test_ai_error_from_provider_maps_to_502() -> None:
         async def generate(self, prompt: str) -> GeneratedIdea:
             raise AIProviderError("AI-провайдер вернул ошибку HTTP 500.")
 
-    settings = Settings(ai_provider="mock", openai_api_key=None)
+    settings = Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings, provider=FailingProvider())) as test_client:
         response = test_client.post("/api/ai/generate", json={"prompt": "Про море"})
 

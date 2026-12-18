@@ -46,6 +46,12 @@ function toolActionLabel(tool: string): string {
 
 function friendlyAgentError(error: { message: string; status: number | null }): string {
   if (error.status === 503) {
+    const cleaned = error.message
+      .replace(/^SaltTalk API:\s*/, '')
+      .replace(/\s*\(HTTP \d+[^)]*\)\.?$/, '');
+    if (/очеред|перегруж/i.test(cleaned)) {
+      return cleaned;
+    }
     return 'Помощник временно недоступен. Попробуй чуть позже.';
   }
   if (error.status === 502) {

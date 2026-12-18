@@ -6,6 +6,7 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
     Counter,
+    Gauge,
     Histogram,
     generate_latest,
 )
@@ -145,6 +146,79 @@ class Metrics:
             ["kind"],
             registry=self.registry,
         )
+        # Day 34: кэш, лимиты, надёжность провайдера и очередь AI-вызовов.
+        self.cache_hits_total = Counter(
+            "salttalk_cache_hits_total",
+            "AI response cache hits by cache kind.",
+            ["cache"],
+            registry=self.registry,
+        )
+        self.cache_misses_total = Counter(
+            "salttalk_cache_misses_total",
+            "AI response cache misses by cache kind.",
+            ["cache"],
+            registry=self.registry,
+        )
+        self.cache_hit_ratio = Gauge(
+            "salttalk_cache_hit_ratio",
+            "Share of cache hits among cache lookups.",
+            registry=self.registry,
+        )
+        self.rate_limit_rejections_total = Counter(
+            "salttalk_rate_limit_rejections_total",
+            "Requests rejected by user request rate limit.",
+            registry=self.registry,
+        )
+        self.budget_limit_rejections_total = Counter(
+            "salttalk_budget_limit_rejections_total",
+            "Requests rejected by daily service budget.",
+            registry=self.registry,
+        )
+        self.provider_timeout_total = Counter(
+            "salttalk_provider_timeout_total",
+            "AI provider calls that timed out.",
+            ["provider", "model", "is_mock"],
+            registry=self.registry,
+        )
+        self.provider_errors_total = Counter(
+            "salttalk_provider_errors_total",
+            "AI provider call errors by safe error type.",
+            ["provider", "model", "is_mock", "error_type"],
+            registry=self.registry,
+        )
+        self.ai_active_calls = Gauge(
+            "salttalk_ai_active_calls",
+            "Currently active AI requests holding a concurrency slot.",
+            registry=self.registry,
+        )
+        self.ai_queue_depth = Gauge(
+            "salttalk_ai_queue_depth",
+            "AI requests currently waiting in the bounded queue.",
+            registry=self.registry,
+        )
+        self.ai_queue_rejections_total = Counter(
+            "salttalk_ai_queue_rejections_total",
+            "AI requests rejected by bounded queue.",
+            ["reason"],
+            registry=self.registry,
+        )
+        self._cache_hit_count = 0
+        self._cache_miss_count = 0
+        self.cache_hit_ratio.set(0.0)
+
+    def record_cache_hit(self, cache: str) -> None:
+        self.cache_hits_total.labels(cache=cache).inc()
+        self._cache_hit_count += 1
+        total = self._cache_hit_count + self._cache_miss_count
+        if total > 0:
+            self.cache_hit_ratio.set(self._cache_hit_count / total)
+
+    def record_cache_miss(self, cache: str) -> None:
+        self.cache_misses_total.labels(cache=cache).inc()
+        self._cache_miss_count += 1
+        total = self._cache_hit_count + self._cache_miss_count
+        if total > 0:
+            self.cache_hit_ratio.set(self._cache_hit_count / total)
 
     def render(self) -> tuple[bytes, str]:
         return generate_latest(self.registry), CONTENT_TYPE_LATEST

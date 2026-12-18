@@ -113,7 +113,7 @@ def chat(
     registry: ToolRegistry | None = None,
     history: list[dict[str, str]] | None = None,
 ):
-    resolved_settings = settings or Settings(ai_provider="mock", openai_api_key=None)
+    resolved_settings = settings or Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     app = create_app(
         settings=resolved_settings,
         agent_provider=provider,
@@ -128,7 +128,7 @@ def chat(
 
 @pytest.fixture
 def mock_client() -> TestClient:
-    settings = Settings(ai_provider="mock", openai_api_key=None)
+    settings = Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as client:
         yield client
 
@@ -473,6 +473,7 @@ def test_provider_error_maps_and_does_not_leak_secret(
 # 10. Достижение лимита вызовов инструментов.
 def test_tool_call_limit_stops_loop() -> None:
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_tool_calls=2,
@@ -494,6 +495,7 @@ def test_tool_call_limit_stops_loop() -> None:
 
 def test_multiple_tool_calls_in_one_response_respect_limit() -> None:
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_tool_calls=2,
@@ -522,6 +524,7 @@ def test_multiple_tool_calls_in_one_response_respect_limit() -> None:
 # 11. Достижение лимита обращений к модели.
 def test_model_turn_limit_stops_loop() -> None:
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_tool_calls=10,
@@ -560,6 +563,7 @@ def test_deadline_exceeded_stops_loop_without_tool_execution() -> None:
         on_call=advance_after_model_call,
     )
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_deadline_seconds=1.0,
@@ -630,7 +634,7 @@ def test_existing_endpoints_unchanged_with_agent_enabled(mock_client: TestClient
 
 # Дополнительные проверки ограничений и валидации запроса.
 def test_request_validation() -> None:
-    settings = Settings(ai_provider="mock", openai_api_key=None)
+    settings = Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as client:
         invalid_payloads = [
             {},
@@ -657,6 +661,7 @@ def test_request_validation() -> None:
 def test_history_is_trimmed_before_sending_to_model() -> None:
     provider = ScriptedProvider([final_turn("Ответ")])
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_history_messages=2,
@@ -682,6 +687,7 @@ def test_history_is_trimmed_before_sending_to_model() -> None:
 def test_history_char_limit() -> None:
     provider = ScriptedProvider([final_turn("Ответ")])
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_history_messages=10,
@@ -702,6 +708,7 @@ def test_history_char_limit() -> None:
 def test_tool_argument_length_limit() -> None:
     registry, called, events = _spy_registry()
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_tool_argument_chars=50,
@@ -725,6 +732,7 @@ def test_tool_argument_length_limit() -> None:
 
 def test_tool_result_size_limit() -> None:
     settings = Settings(
+        cache_enabled=False, user_rate_limit_requests=0,
         ai_provider="mock",
         openai_api_key=None,
         agent_max_tool_result_chars=120,
@@ -779,7 +787,7 @@ def test_non_read_only_tool_is_refused_in_m2() -> None:
 
 
 def test_agent_openai_without_key_returns_503_not_mock() -> None:
-    settings = Settings(ai_provider="openai", openai_api_key=None)
+    settings = Settings(ai_provider="openai", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
     with TestClient(create_app(settings=settings)) as client:
         response = client.post(
             "/api/agent/chat",

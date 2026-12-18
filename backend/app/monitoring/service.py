@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..ai.base import AINotConfiguredError, AIProviderError, ModelUsage
+from ..ai.base import AINotConfiguredError, AIProviderError, AIProviderTimeoutError, ModelUsage
 from ..config import Settings
 from ..rag import RetrievalError
 from ..storage import StorageError
@@ -81,6 +81,10 @@ SAFE_ERROR_TYPES = frozenset(
         "conversation_not_found",
         "validation_error",
         "synthetic_error",
+        "rate_limit_exceeded",
+        "budget_exceeded",
+        "queue_full",
+        "queue_timeout",
         "unexpected_error",
     }
 )
@@ -93,6 +97,9 @@ SAFE_STAGES = frozenset(
         "storage",
         "request_validation",
         "synthetic_test",
+        "rate_limit",
+        "budget",
+        "queue",
         "http",
         "unknown",
     }
@@ -148,6 +155,8 @@ def safe_error_code(code: str | None) -> str:
 def classify_provider_error(exc: BaseException) -> str:
     if isinstance(exc, AINotConfiguredError):
         return "provider_not_configured"
+    if isinstance(exc, AIProviderTimeoutError):
+        return "provider_timeout"
     if isinstance(exc, StorageError):
         return "storage_error"
     if isinstance(exc, RetrievalError):
@@ -189,8 +198,14 @@ def classify_http_error(status_code: int, detail: str) -> tuple[str, str]:
         if "хранилищ" in lowered:
             return "storage", "storage_error"
         return "model_call", "provider_not_configured"
+    if status_code == 429:
+        if "бюджет" in lowered:
+            return "budget", "budget_exceeded"
+        return "rate_limit", "rate_limit_exceeded"
     if status_code == 502:
         return "model_call", "provider_error"
+    if status_code == 504:
+        return "model_call", "provider_timeout"
     return "http", "unexpected_error"
 
 
@@ -212,12 +227,14 @@ class TelemetryService:
         settings: Settings,
         metrics: Metrics | None = None,
         pricing: ModelPricing | None = None,
+        limits: Any = None,
         clock: Any = time.time,
     ) -> None:
         self.repository = repository
         self.settings = settings
         self.metrics = metrics or Metrics()
         self.pricing = pricing or ModelPricing.from_json(settings.model_pricing_json)
+        self._limits = limits
         self._clock = clock
 
     def start_context(
@@ -238,6 +255,80 @@ class TelemetryService:
     def _test_label(context: TelemetryContext | None) -> str:
         return "true" if context is not None and context.test_event else "false"
 
+    def record_cache_hit(self, cache: str) -> None:
+        self.metrics.record_cache_hit(cache)
+
+    def record_cache_miss(self, cache: str) -> None:
+        self.metrics.record_cache_miss(cache)
+
+    def record_provider_error(
+        self,
+        *,
+        provider: str,
+        model: str,
+        is_mock: bool,
+        error_type: str,
+    ) -> None:
+        provider_label = _safe_label(provider, fallback="other", max_length=32)
+        model_label = _safe_label(model, fallback="unknown", max_length=80)
+        mock_label = "true" if is_mock else "false"
+        safe_type = safe_error_type(error_type)
+        self.metrics.provider_errors_total.labels(
+            provider=provider_label,
+            model=model_label,
+            is_mock=mock_label,
+            error_type=safe_type,
+        ).inc()
+        if safe_type == "provider_timeout":
+            self.metrics.provider_timeout_total.labels(
+                provider=provider_label,
+                model=model_label,
+                is_mock=mock_label,
+            ).inc()
+
+    def estimate_model_cost(
+        self,
+        *,
+        provider: str,
+        model: str,
+        usage: ModelUsage | None,
+    ) -> Any:
+        return self.pricing.estimate(provider=provider, model=model, usage=usage)
+
+    def reserve_budget_for_usage(
+        self,
+        *,
+        provider: str,
+        model: str,
+        estimated_usage: ModelUsage | None,
+    ) -> str | None:
+        """Резервирует ожидаемую стоимость вызова, если usage и цена известны."""
+        if self._limits is None or estimated_usage is None:
+            return None
+        estimate = self.estimate_model_cost(
+            provider=provider,
+            model=model,
+            usage=estimated_usage,
+        )
+        if estimate.estimated_cost is None or estimate.currency is None:
+            return None
+        return self._limits.reserve_budget(
+            estimate.estimated_cost,
+            estimate.currency,
+            now=float(self._clock()),
+        )
+
+    def release_budget_reservation(self, reservation_id: str | None) -> None:
+        if self._limits is None or not reservation_id:
+            return
+        try:
+            self._limits.release_budget_reservation(
+                reservation_id,
+                now=float(self._clock()),
+            )
+        except Exception:
+            pass
+
     def record_model_call(
         self,
         context: TelemetryContext | None,
@@ -251,6 +342,8 @@ class TelemetryService:
         attempt: int = 1,
         error_type: str | None = None,
         error_stage: str | None = None,
+        reservation_id: str | None = None,
+        charge_budget: bool = True,
     ) -> None:
         provider_label = _safe_label(provider, fallback="other", max_length=32)
         model_label = _safe_label(model, fallback="unknown", max_length=80)
@@ -341,10 +434,29 @@ class TelemetryService:
                 test_event=test_label,
             ).inc()
 
+        now = float(self._clock())
+        if self._limits is not None and charge_budget:
+            try:
+                if reservation_id:
+                    self._limits.commit_budget_reservation(
+                        reservation_id,
+                        cost.estimated_cost,
+                        cost.currency,
+                        now=now,
+                    )
+                else:
+                    self._limits.record_model_cost(
+                        cost.estimated_cost,
+                        cost.currency,
+                        now=now,
+                    )
+            except Exception:
+                # Учёт бюджета не должен ломать основной AI-сценарий.
+                pass
         try:
             self.repository.insert_model_call(
                 request_id=request_id,
-                created_at=float(self._clock()),
+                created_at=now,
                 operation=operation,
                 provider=provider_label,
                 model=model_label,

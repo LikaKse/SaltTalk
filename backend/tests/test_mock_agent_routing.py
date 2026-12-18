@@ -27,6 +27,8 @@ def make_client(tmp_path: Path) -> TestClient:
         ai_provider="mock",
         openai_api_key=None,
         database_path=str(tmp_path / "routing.sqlite3"),
+        cache_enabled=False,
+        user_rate_limit_requests=0,
     )
     return TestClient(create_app(settings=settings))
 

@@ -43,6 +43,13 @@ ALERT_WINDOW_MINUTES_LIMIT = 1440
 ALERT_COOLDOWN_SECONDS_LIMIT = 86400
 ALERT_EVALUATION_INTERVAL_LIMIT = 3600.0
 DAILY_REPORT_INTERVAL_LIMIT = 604800.0
+# Day 34: кэширование, лимиты, routing, concurrency и очередь.
+CACHE_TTL_SECONDS_MAX = 604800.0
+USER_RATE_LIMIT_REQUESTS_LIMIT = 100000
+USER_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+AI_MAX_CONCURRENCY_LIMIT = 64
+AI_QUEUE_MAX_SIZE_LIMIT = 1000
+AI_QUEUE_TIMEOUT_SECONDS_MAX = 120.0
 
 DEFAULT_DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "salttalk.sqlite3"
 DEFAULT_KNOWLEDGE_DIR = Path(__file__).resolve().parent / "rag" / "knowledge"
@@ -94,6 +101,19 @@ class Settings:
     alert_evaluation_interval_seconds: float = 60.0
     daily_report_interval_seconds: float = 86400.0
     monitoring_scheduler_enabled: bool = True
+    # Day 34: кэширование ответов, лимиты, бюджет, routing и очередь AI-вызовов.
+    cache_enabled: bool = True
+    cache_ttl_seconds: float = 300.0
+    user_rate_limit_requests: int = 60
+    user_rate_limit_window_seconds: int = 60
+    service_daily_budget: float | None = None
+    service_daily_budget_currency: str = "USD"
+    ai_routing_enabled: bool = True
+    ai_simple_model: str | None = None
+    ai_complex_model: str | None = None
+    ai_max_concurrency: int = 4
+    ai_queue_max_size: int = 16
+    ai_queue_timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         if not 1 <= self.agent_max_tool_calls <= AGENT_MAX_TOOL_CALLS_LIMIT:
@@ -200,6 +220,48 @@ class Settings:
             raise ValueError(
                 "DAILY_REPORT_INTERVAL_SECONDS должен быть больше 0 и не больше "
                 f"{DAILY_REPORT_INTERVAL_LIMIT:g}"
+            )
+        if (
+            not math.isfinite(self.cache_ttl_seconds)
+            or self.cache_ttl_seconds <= 0
+            or self.cache_ttl_seconds > CACHE_TTL_SECONDS_MAX
+        ):
+            raise ValueError(
+                "CACHE_TTL_SECONDS должен быть больше 0 и не больше "
+                f"{CACHE_TTL_SECONDS_MAX:g}"
+            )
+        if not 0 <= self.user_rate_limit_requests <= USER_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError(
+                "USER_RATE_LIMIT_REQUESTS должен быть от 0 до "
+                f"{USER_RATE_LIMIT_REQUESTS_LIMIT}"
+            )
+        if not 1 <= self.user_rate_limit_window_seconds <= USER_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError(
+                "USER_RATE_LIMIT_WINDOW_SECONDS должен быть от 1 до "
+                f"{USER_RATE_LIMIT_WINDOW_SECONDS_LIMIT}"
+            )
+        if self.service_daily_budget is not None and (
+            not math.isfinite(self.service_daily_budget) or self.service_daily_budget <= 0
+        ):
+            raise ValueError("SERVICE_DAILY_BUDGET должен быть больше 0 или пустым")
+        if not self.service_daily_budget_currency or not self.service_daily_budget_currency.strip():
+            raise ValueError("SERVICE_DAILY_BUDGET_CURRENCY не должен быть пустым")
+        if not 1 <= self.ai_max_concurrency <= AI_MAX_CONCURRENCY_LIMIT:
+            raise ValueError(
+                f"AI_MAX_CONCURRENCY должен быть от 1 до {AI_MAX_CONCURRENCY_LIMIT}"
+            )
+        if not 0 <= self.ai_queue_max_size <= AI_QUEUE_MAX_SIZE_LIMIT:
+            raise ValueError(
+                f"AI_QUEUE_MAX_SIZE должен быть от 0 до {AI_QUEUE_MAX_SIZE_LIMIT}"
+            )
+        if (
+            not math.isfinite(self.ai_queue_timeout_seconds)
+            or self.ai_queue_timeout_seconds <= 0
+            or self.ai_queue_timeout_seconds > AI_QUEUE_TIMEOUT_SECONDS_MAX
+        ):
+            raise ValueError(
+                "AI_QUEUE_TIMEOUT_SECONDS должен быть больше 0 и не больше "
+                f"{AI_QUEUE_TIMEOUT_SECONDS_MAX:g}"
             )
 
 
@@ -497,5 +559,66 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             "MONITORING_SCHEDULER_ENABLED",
             _clean(source.get("MONITORING_SCHEDULER_ENABLED")),
             default=True,
+        ),
+        cache_enabled=_parse_bool(
+            "CACHE_ENABLED",
+            _clean(source.get("CACHE_ENABLED")),
+            default=True,
+        ),
+        cache_ttl_seconds=_parse_bounded_float(
+            "CACHE_TTL_SECONDS",
+            _clean(source.get("CACHE_TTL_SECONDS")),
+            default=300.0,
+            minimum=0.0,
+            maximum=CACHE_TTL_SECONDS_MAX,
+        ),
+        user_rate_limit_requests=_parse_bounded_int(
+            "USER_RATE_LIMIT_REQUESTS",
+            _clean(source.get("USER_RATE_LIMIT_REQUESTS")),
+            default=60,
+            minimum=0,
+            maximum=USER_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        user_rate_limit_window_seconds=_parse_bounded_int(
+            "USER_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("USER_RATE_LIMIT_WINDOW_SECONDS")),
+            default=60,
+            minimum=1,
+            maximum=USER_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        service_daily_budget=_parse_optional_positive_float(
+            "SERVICE_DAILY_BUDGET",
+            _clean(source.get("SERVICE_DAILY_BUDGET")),
+        ),
+        service_daily_budget_currency=(
+            _clean(source.get("SERVICE_DAILY_BUDGET_CURRENCY")) or "USD"
+        ),
+        ai_routing_enabled=_parse_bool(
+            "AI_ROUTING_ENABLED",
+            _clean(source.get("AI_ROUTING_ENABLED")),
+            default=True,
+        ),
+        ai_simple_model=_clean(source.get("AI_SIMPLE_MODEL")),
+        ai_complex_model=_clean(source.get("AI_COMPLEX_MODEL")),
+        ai_max_concurrency=_parse_bounded_int(
+            "AI_MAX_CONCURRENCY",
+            _clean(source.get("AI_MAX_CONCURRENCY")),
+            default=4,
+            minimum=1,
+            maximum=AI_MAX_CONCURRENCY_LIMIT,
+        ),
+        ai_queue_max_size=_parse_bounded_int(
+            "AI_QUEUE_MAX_SIZE",
+            _clean(source.get("AI_QUEUE_MAX_SIZE")),
+            default=16,
+            minimum=0,
+            maximum=AI_QUEUE_MAX_SIZE_LIMIT,
+        ),
+        ai_queue_timeout_seconds=_parse_bounded_float(
+            "AI_QUEUE_TIMEOUT_SECONDS",
+            _clean(source.get("AI_QUEUE_TIMEOUT_SECONDS")),
+            default=5.0,
+            minimum=0.0,
+            maximum=AI_QUEUE_TIMEOUT_SECONDS_MAX,
         ),
     )

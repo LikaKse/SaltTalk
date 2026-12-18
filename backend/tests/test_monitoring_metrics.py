@@ -522,13 +522,16 @@ def test_migration_v1_to_v2_preserves_existing_data(tmp_path: Path) -> None:
         old_row = connection.execute(
             "SELECT source_text, translated_text FROM translations WHERE id = 'old-id'"
         ).fetchone()
-    assert version == SCHEMA_VERSION == 2
+    assert version == SCHEMA_VERSION == 3
     assert {
         "telemetry_requests",
         "telemetry_model_calls",
         "telemetry_tool_calls",
         "telemetry_alerts",
         "telemetry_reports",
+        "response_cache",
+        "request_rate_limits",
+        "daily_budget_usage",
     } <= tables
     assert old_row == ("мама", "масамаса")
 

@@ -34,6 +34,18 @@ class AIProviderError(RuntimeError):
     """Провайдер не смог получить корректный ответ."""
 
 
+class AIProviderTransientError(AIProviderError):
+    """Временная ошибка провайдера: timeout, сеть, HTTP 429/5xx."""
+
+
+class AIProviderTimeoutError(AIProviderTransientError):
+    """Провайдер не ответил в пределах таймаута."""
+
+
+class AIProviderPermanentError(AIProviderError):
+    """Постоянная ошибка провайдера: валидация, 4xx, некорректный формат."""
+
+
 class AINotConfiguredError(AIProviderError):
     """Провайдер выбран, но не настроен (например, нет API-ключа)."""
 
@@ -112,6 +124,15 @@ class ToolCallingProvider(ABC):
     ) -> ToolCallingCompletion:
         """Возвращает финальный ответ или вызовы инструментов с аргументами."""
 
+    def estimate_request_usage(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolDefinition],
+    ) -> ModelUsage | None:
+        """Ожидаемый usage для предварительного резерва бюджета, если он известен."""
+        del messages, tools
+        return None
+
 
 class AIProvider(ABC):
     """Интерфейс провайдера. Реальный вызов модели возможен только на backend."""
@@ -131,3 +152,8 @@ class AIProvider(ABC):
     @abstractmethod
     async def generate(self, prompt: str) -> GeneratedIdea:
         """Возвращает обычную фразу и объяснение её смысла."""
+
+    def estimate_usage(self, prompt: str) -> ModelUsage | None:
+        """Ожидаемый usage генерации для резерва бюджета, если он известен."""
+        del prompt
+        return None

@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 INITIALIZATION_TIMEOUT_SECONDS = 10.0
 _INITIALIZATION_RETRY_DELAY_SECONDS = 0.01
 
@@ -191,9 +191,64 @@ MIGRATION_2: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_3: tuple[str, ...] = (
+    """
+    CREATE TABLE response_cache (
+        cache_key TEXT PRIMARY KEY,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_response_cache_expires
+        ON response_cache (expires_at)
+    """,
+    """
+    CREATE TABLE request_rate_limits (
+        client_key TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        request_count INTEGER NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (client_key, window_start)
+    )
+    """,
+    """
+    CREATE INDEX idx_request_rate_limits_window
+        ON request_rate_limits (window_start)
+    """,
+    """
+    CREATE TABLE daily_budget_usage (
+        day TEXT NOT NULL,
+        currency TEXT NOT NULL,
+        spent_cost REAL NOT NULL DEFAULT 0,
+        known_cost_calls INTEGER NOT NULL DEFAULT 0,
+        unknown_cost_calls INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (day, currency)
+    )
+    """,
+    """
+    CREATE TABLE daily_budget_holds (
+        id TEXT PRIMARY KEY,
+        day TEXT NOT NULL,
+        currency TEXT NOT NULL,
+        reserved_cost REAL NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('reserved', 'committed', 'released')),
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX idx_daily_budget_holds_day_status
+        ON daily_budget_holds (day, currency, status)
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_1,
     2: MIGRATION_2,
+    3: MIGRATION_3,
 }
 
 

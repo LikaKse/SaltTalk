@@ -15,6 +15,7 @@ from ..ai.base import (
     ChatMessage,
     ToolCallingProvider,
 )
+from ..ai.routing import ProviderRoute, resolve_agent_route
 from ..config import Settings
 from ..monitoring.instrumentation import call_model_with_observability
 from ..monitoring.service import TelemetryContext, TelemetryService
@@ -96,6 +97,7 @@ class AgentRunOutcome:
     status: AgentStatus
     tool_calls: tuple[AgentToolTrace, ...] = ()
     pending_action: PendingActionView | None = None
+    model: str | None = None
 
 
 class AgentRunner:
@@ -143,6 +145,23 @@ class AgentRunner:
     ) -> list[ChatMessage]:
         return self._build_messages(message, history)
 
+    def select_route(self, messages: Sequence[ChatMessage]) -> ProviderRoute:
+        return resolve_agent_route(self._provider, messages, self._settings)
+
+    def is_cacheable_outcome(self, outcome: AgentRunOutcome) -> bool:
+        if outcome.status != "completed" or outcome.pending_action is not None:
+            return False
+        stateful_tools = {"get_translation_history", "count_translations"}
+        for trace in outcome.tool_calls:
+            spec = self._registry.get(trace.tool)
+            if spec is None or not spec.read_only:
+                return False
+            if trace.tool in stateful_tools:
+                return False
+            if trace.status != "ok":
+                return False
+        return True
+
     async def run_messages(
         self,
         messages: list[ChatMessage],
@@ -157,19 +176,27 @@ class AgentRunner:
         traces: list[AgentToolTrace] = []
         tool_calls_used = 0
         model_turns = 0
+        last_model: str | None = None
 
         while True:
             if model_turns >= self._settings.agent_max_model_turns:
-                return self._limit_outcome("model_turn_limit", traces)
+                return self._limit_outcome("model_turn_limit", traces, model=last_model)
             remaining = deadline - self._clock()
             if remaining <= 0:
-                return self._limit_outcome("deadline_exceeded", traces)
+                return self._limit_outcome("deadline_exceeded", traces, model=last_model)
 
             model_turns += 1
+            route = self.select_route(messages)
+            last_model = route.model
+            selected_provider = route.provider
+            estimated_usage = selected_provider.estimate_request_usage(
+                messages,
+                tool_definitions,
+            )
 
             async def _call_provider() -> Any:
                 try:
-                    return await self._provider.complete_with_tools(
+                    return await selected_provider.complete_with_tools(
                         messages,
                         tool_definitions,
                         timeout_seconds=remaining,
@@ -183,9 +210,9 @@ class AgentRunner:
                 telemetry=self._telemetry,
                 context=telemetry_context,
                 settings=self._settings,
-                provider_name=self._provider.name,
-                model=self._provider.model,
-                is_mock=self._provider.is_mock,
+                provider_name=route.provider_name,
+                model=route.model,
+                is_mock=route.is_mock,
                 operation=(
                     telemetry_context.operation
                     if telemetry_context is not None
@@ -193,15 +220,17 @@ class AgentRunner:
                 ),
                 call=_call_provider,
                 usage_extractor=lambda result: result.usage,
+                timeout_seconds=remaining,
+                estimated_usage=estimated_usage,
             )
 
             if self._clock() >= deadline:
-                return self._limit_outcome("deadline_exceeded", traces)
+                return self._limit_outcome("deadline_exceeded", traces, model=last_model)
 
             requested_calls = tuple(completion.tool_calls)
             if requested_calls:
                 if tool_calls_used + len(requested_calls) > self._settings.agent_max_tool_calls:
-                    return self._limit_outcome("tool_call_limit", traces)
+                    return self._limit_outcome("tool_call_limit", traces, model=last_model)
 
                 processed: list[
                     tuple[
@@ -412,6 +441,7 @@ class AgentRunner:
                             status="requires_confirmation",
                             tool_calls=tuple(traces),
                             pending_action=pending_action,
+                            model=last_model,
                         )
                     if outcome is None:
                         continue
@@ -440,7 +470,7 @@ class AgentRunner:
                     )
 
                 if deadline_hit:
-                    return self._limit_outcome("deadline_exceeded", traces)
+                    return self._limit_outcome("deadline_exceeded", traces, model=last_model)
                 continue
 
             final_content = (completion.content or "").strip()
@@ -452,6 +482,7 @@ class AgentRunner:
                 message=final_content,
                 status="completed",
                 tool_calls=tuple(traces),
+                model=last_model,
             )
 
     def _build_messages(
@@ -481,9 +512,12 @@ class AgentRunner:
         self,
         status: AgentStatus,
         traces: list[AgentToolTrace],
+        *,
+        model: str | None = None,
     ) -> AgentRunOutcome:
         return AgentRunOutcome(
             message=_LIMIT_MESSAGES[status],
             status=status,
             tool_calls=tuple(traces),
+            model=model,
         )

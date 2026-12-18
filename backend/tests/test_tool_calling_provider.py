@@ -150,7 +150,7 @@ def test_openai_provider_sequential_tool_calling_through_agent_endpoint() -> Non
                 http_client=llm_client,
             )
             app = create_app(
-                settings=Settings(ai_provider="mock", openai_api_key=None),
+                settings=Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0),
                 provider=provider,
             )
             api_transport = httpx.ASGITransport(app=app)
@@ -367,7 +367,7 @@ def test_openai_provider_maps_http_error_without_leaking_key_in_agent_endpoint()
                 http_client=llm_client,
             )
             app = create_app(
-                settings=Settings(ai_provider="mock", openai_api_key=None),
+                settings=Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0),
                 provider=provider,
             )
             api_transport = httpx.ASGITransport(app=app)

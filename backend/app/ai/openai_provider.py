@@ -17,6 +17,9 @@ from .base import (
     AINotConfiguredError,
     AIProvider,
     AIProviderError,
+    AIProviderPermanentError,
+    AIProviderTimeoutError,
+    AIProviderTransientError,
     ChatMessage,
     GeneratedIdea,
     ModelUsage,
@@ -51,14 +54,14 @@ def _extract_json_object(raw_content: str) -> dict[str, Any]:
         start = content.find("{")
         end = content.rfind("}")
         if start == -1 or end <= start:
-            raise AIProviderError("AI-провайдер вернул ответ не в формате JSON.") from None
+            raise AIProviderPermanentError("AI-провайдер вернул ответ не в формате JSON.") from None
         try:
             parsed = json.loads(content[start : end + 1])
         except json.JSONDecodeError as exc:
-            raise AIProviderError("AI-провайдер вернул некорректный JSON.") from exc
+            raise AIProviderPermanentError("AI-провайдер вернул некорректный JSON.") from exc
 
     if not isinstance(parsed, dict):
-        raise AIProviderError("AI-провайдер вернул JSON не в виде объекта.")
+        raise AIProviderPermanentError("AI-провайдер вернул JSON не в виде объекта.")
     return parsed
 
 
@@ -153,12 +156,17 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
                 async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
                     response = await client.post(url, json=payload, headers=headers)
         except httpx.TimeoutException as exc:
-            raise AIProviderError("AI-провайдер не ответил вовремя.") from exc
+            raise AIProviderTimeoutError("AI-провайдер не ответил вовремя.") from exc
         except httpx.HTTPError as exc:
-            raise AIProviderError("Не удалось подключиться к AI-провайдеру.") from exc
+            raise AIProviderTransientError("Не удалось подключиться к AI-провайдеру.") from exc
 
         if response.status_code >= 400:
-            raise AIProviderError(
+            error_cls = (
+                AIProviderTransientError
+                if response.status_code in {408, 425, 429} or response.status_code >= 500
+                else AIProviderPermanentError
+            )
+            raise error_cls(
                 f"AI-провайдер вернул ошибку HTTP {response.status_code}."
             )
 
@@ -167,18 +175,18 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
             content = data["choices"][0]["message"]["content"]
             usage = _parse_usage(data)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.") from exc
+            raise AIProviderPermanentError("AI-провайдер вернул ответ неожиданного формата.") from exc
 
         if not isinstance(content, str) or not content.strip():
-            raise AIProviderError("AI-провайдер вернул пустой ответ.")
+            raise AIProviderPermanentError("AI-провайдер вернул пустой ответ.")
 
         parsed = _extract_json_object(content)
         plain_phrase = parsed.get("plain_phrase")
         explanation = parsed.get("explanation")
         if not isinstance(plain_phrase, str) or not plain_phrase.strip():
-            raise AIProviderError("AI-провайдер не вернул поле plain_phrase.")
+            raise AIProviderPermanentError("AI-провайдер не вернул поле plain_phrase.")
         if not isinstance(explanation, str) or not explanation.strip():
-            raise AIProviderError("AI-провайдер не вернул поле explanation.")
+            raise AIProviderPermanentError("AI-провайдер не вернул поле explanation.")
 
         return GeneratedIdea(
             plain_phrase=plain_phrase.strip(),
@@ -237,12 +245,17 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
                 async with httpx.AsyncClient(timeout=request_timeout) as client:
                     response = await client.post(url, json=payload, headers=headers)
         except httpx.TimeoutException as exc:
-            raise AIProviderError("AI-провайдер не ответил вовремя.") from exc
+            raise AIProviderTimeoutError("AI-провайдер не ответил вовремя.") from exc
         except httpx.HTTPError as exc:
-            raise AIProviderError("Не удалось подключиться к AI-провайдеру.") from exc
+            raise AIProviderTransientError("Не удалось подключиться к AI-провайдеру.") from exc
 
         if response.status_code >= 400:
-            raise AIProviderError(
+            error_cls = (
+                AIProviderTransientError
+                if response.status_code in {408, 425, 429} or response.status_code >= 500
+                else AIProviderPermanentError
+            )
+            raise error_cls(
                 f"AI-провайдер вернул ошибку HTTP {response.status_code}."
             )
 
@@ -251,28 +264,28 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
             message = data["choices"][0]["message"]
             usage = _parse_usage(data)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.") from exc
+            raise AIProviderPermanentError("AI-провайдер вернул ответ неожиданного формата.") from exc
 
         if not isinstance(message, dict):
-            raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.")
+            raise AIProviderPermanentError("AI-провайдер вернул ответ неожиданного формата.")
 
         raw_content = message.get("content")
         if raw_content is not None and not isinstance(raw_content, str):
-            raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.")
+            raise AIProviderPermanentError("AI-провайдер вернул ответ неожиданного формата.")
         content = raw_content.strip() if isinstance(raw_content, str) and raw_content.strip() else None
 
         raw_tool_calls = message.get("tool_calls")
         if raw_tool_calls is None:
             raw_tool_calls = []
         if not isinstance(raw_tool_calls, list):
-            raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.")
+            raise AIProviderPermanentError("AI-провайдер вернул ответ неожиданного формата.")
 
         tool_calls: list[ToolCallRequest] = []
         for raw_call in raw_tool_calls:
             tool_calls.append(_parse_tool_call(raw_call))
 
         if not tool_calls and content is None:
-            raise AIProviderError("AI-провайдер вернул пустой ответ.")
+            raise AIProviderPermanentError("AI-провайдер вернул пустой ответ.")
 
         return ToolCallingCompletion(
             content=content,
@@ -307,21 +320,21 @@ def _to_openai_message(message: ChatMessage) -> dict[str, Any]:
 
 def _parse_tool_call(raw_call: object) -> ToolCallRequest:
     if not isinstance(raw_call, dict):
-        raise AIProviderError("AI-провайдер вернул некорректный вызов инструмента.")
+        raise AIProviderPermanentError("AI-провайдер вернул некорректный вызов инструмента.")
     call_id = raw_call.get("id")
     function = raw_call.get("function")
     if not isinstance(call_id, str) or not call_id.strip() or not isinstance(function, dict):
-        raise AIProviderError("AI-провайдер вернул некорректный вызов инструмента.")
+        raise AIProviderPermanentError("AI-провайдер вернул некорректный вызов инструмента.")
     name = function.get("name")
     if not isinstance(name, str) or not name.strip():
-        raise AIProviderError("AI-провайдер вернул некорректный вызов инструмента.")
+        raise AIProviderPermanentError("AI-провайдер вернул некорректный вызов инструмента.")
     raw_arguments = function.get("arguments")
     if isinstance(raw_arguments, str):
         arguments_json = raw_arguments
     elif isinstance(raw_arguments, dict):
         arguments_json = json.dumps(raw_arguments, ensure_ascii=False)
     else:
-        raise AIProviderError("AI-провайдер вернул некорректный вызов инструмента.")
+        raise AIProviderPermanentError("AI-провайдер вернул некорректный вызов инструмента.")
     return ToolCallRequest(
         id=call_id.strip(),
         name=name.strip(),

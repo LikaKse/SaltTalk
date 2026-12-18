@@ -87,6 +87,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "ai_provider": "mock",
         "openai_api_key": None,
         "database_path": str(tmp_path / "monitoring-api.sqlite3"),
+        "cache_enabled": False,
+        "user_rate_limit_requests": 0,
     }
     values.update(overrides)
     return Settings(**values)
