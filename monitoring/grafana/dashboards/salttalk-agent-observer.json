@@ -10,9 +10,10 @@
       "id": 1,
       "type": "timeseries",
       "title": "Количество запросов",
+      "description": "Запросы агента (salttalk_agent_requests_total) без тестовых событий. requests/sec — rate за 5m, requests in interval — increase за $__rate_interval.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short", "noValue": "Нет данных: запросов к агенту ещё не было" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
@@ -30,9 +31,10 @@
       "id": 2,
       "type": "timeseries",
       "title": "Input/output tokens",
+      "description": "Токены из provider usage (salttalk_model_tokens_total). Метрика появляется только при наличии usage; mock-провайдер usage не возвращает, поэтому панель может быть пустой. Причины недоступности видны в salttalk_model_usage_unavailable_total.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short", "noValue": "Нет данных: провайдер не вернул usage (mock-режим или usage недоступен)" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
@@ -50,9 +52,10 @@
       "id": 3,
       "type": "stat",
       "title": "Оценочная стоимость",
+      "description": "Оценочная стоимость по настроенным ценам MODEL_PRICING_JSON (salttalk_model_estimated_cost_total). Появляется только при наличии usage и цены модели; причины недоступности видны в salttalk_model_cost_unavailable_total.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "currencyUSD" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "noValue": "Нет данных: usage недоступен или цена модели не задана" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
@@ -69,18 +72,19 @@
       "id": 4,
       "type": "timeseries",
       "title": "Время ответа",
+      "description": "p95 времени вызова модели и обработки запроса агентом. NaN от histogram_quantile при отсутствии наблюдений в окне отфильтрован, чтобы не показывать некорректные точки.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "s", "noValue": "Нет данных: вызовов модели ещё не было" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(salttalk_model_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(salttalk_model_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval]))) >= 0",
           "legendFormat": "model p95"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(salttalk_agent_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(salttalk_agent_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval]))) >= 0",
           "legendFormat": "agent p95"
         }
       ]
@@ -89,13 +93,14 @@
       "id": 5,
       "type": "timeseries",
       "title": "Ошибки и error rate",
+      "description": "error rate — доля ошибочных запросов агента. При наличии запросов и отсутствии ошибок показывается честный 0%; при отсутствии запросов панель пустая. errors/sec появляется после первой ошибки (salttalk_errors_total создаётся при событии).",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1, "noValue": "Нет данных: запросов за период нет" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(salttalk_agent_requests_total{status=\"error\",test_event=\"false\"}[$__rate_interval])) / clamp_min(sum(rate(salttalk_agent_requests_total{test_event=\"false\"}[$__rate_interval])), 1e-9)",
+          "expr": "((sum(rate(salttalk_agent_requests_total{status=\"error\",test_event=\"false\"}[$__rate_interval])) or (0 * sum(rate(salttalk_agent_requests_total{test_event=\"false\"}[$__rate_interval])))) / sum(rate(salttalk_agent_requests_total{test_event=\"false\"}[$__rate_interval]))) and (sum(rate(salttalk_agent_requests_total{test_event=\"false\"}[$__rate_interval])) > 0)",
           "legendFormat": "error rate"
         },
         {
@@ -109,9 +114,10 @@
       "id": 6,
       "type": "timeseries",
       "title": "Повторные попытки",
+      "description": "Retry-метрики (salttalk_model_retry_attempts_total и salttalk_model_retry_outcomes_total) появляются только после первой повторной попытки. Отсутствие данных означает, что retry-событий не было; нули не подставляются.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short", "noValue": "Нет данных: повторных попыток не было" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
@@ -129,9 +135,10 @@
       "id": 7,
       "type": "timeseries",
       "title": "Вызовы инструментов",
+      "description": "Количество вызовов инструментов по tool (salttalk_tool_calls_total) без тестовых событий.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short", "noValue": "Нет данных: вызовов инструментов ещё не было" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
@@ -144,13 +151,14 @@
       "id": 8,
       "type": "timeseries",
       "title": "Успешность инструментов",
+      "description": "Доля успешных вызовов (status=\"ok\") среди всех вызовов инструмента. Если в окне не было вызовов, линия не строится и не подменяется ложным 0%.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
-      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1, "noValue": "Нет данных: вызовов инструментов за период нет" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (tool) (rate(salttalk_tool_calls_total{status=\"ok\",test_event=\"false\"}[$__rate_interval])) / clamp_min(sum by (tool) (rate(salttalk_tool_calls_total{test_event=\"false\"}[$__rate_interval])), 1e-9)",
+          "expr": "((sum by (tool) (rate(salttalk_tool_calls_total{status=\"ok\",test_event=\"false\"}[$__rate_interval])) or (0 * sum by (tool) (rate(salttalk_tool_calls_total{test_event=\"false\"}[$__rate_interval])))) / sum by (tool) (rate(salttalk_tool_calls_total{test_event=\"false\"}[$__rate_interval]))) and on(tool) (sum by (tool) (rate(salttalk_tool_calls_total{test_event=\"false\"}[$__rate_interval])) > 0)",
           "legendFormat": "{{tool}}"
         }
       ]
@@ -159,13 +167,14 @@
       "id": 9,
       "type": "table",
       "title": "Самые медленные операции",
+      "description": "Топ-10 операций по p95 времени выполнения агента. NaN от histogram_quantile при отсутствии наблюдений отфильтрован.",
       "datasource": { "type": "prometheus", "uid": "salttalk-prometheus" },
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "s", "noValue": "Нет данных: операций за период нет" }, "overrides": [] },
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, histogram_quantile(0.95, sum by (le, operation) (rate(salttalk_agent_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval]))))",
+          "expr": "topk(10, (histogram_quantile(0.95, sum by (le, operation) (rate(salttalk_agent_request_duration_seconds_bucket{test_event=\"false\"}[$__rate_interval]))) >= 0))",
           "legendFormat": "{{operation}}"
         }
       ],
@@ -186,5 +195,5 @@
   "timezone": "browser",
   "title": "SaltTalk — Agent Observer",
   "uid": "salttalk-agent-observer",
-  "version": 1
+  "version": 2
 }
