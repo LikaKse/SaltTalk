@@ -192,6 +192,7 @@ def test_openai_provider_sequential_tool_calling_through_agent_endpoint() -> Non
         "get_translation_history",
         "count_translations",
         "save_translation",
+        "monitoring_observer",
     ]
 
     second_payload = requests[1]

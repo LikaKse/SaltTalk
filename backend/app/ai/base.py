@@ -9,11 +9,25 @@ from typing import Any, Literal
 
 
 @dataclass(frozen=True)
+class ModelUsage:
+    """Usage, фактически возвращённый AI-провайдером.
+
+    Поля остаются None, если провайдер не вернул соответствующие данные.
+    """
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    source: str = "provider"
+
+
+@dataclass(frozen=True)
 class GeneratedIdea:
     """Результат работы провайдера до перевода на солёный язык."""
 
     plain_phrase: str
     explanation: str
+    usage: ModelUsage | None = None
 
 
 class AIProviderError(RuntimeError):
@@ -61,6 +75,7 @@ class ToolCallingCompletion:
 
     content: str | None
     tool_calls: tuple[ToolCallRequest, ...] = ()
+    usage: ModelUsage | None = None
 
 
 class ToolCallingProvider(ABC):

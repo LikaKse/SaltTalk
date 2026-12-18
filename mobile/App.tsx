@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -9,6 +10,7 @@ import {
   Text,
   TextInput,
   View,
+  type ScrollViewInstance,
   type TextInputInstance,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
@@ -23,6 +25,8 @@ import type {
 
 import { api } from './src/api';
 import { AgentPanel } from './src/AgentPanel';
+import { Mascot } from './src/Mascot';
+import { colors, radii } from './src/theme';
 
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_PROMPT_LENGTH = 1_000;
@@ -48,12 +52,6 @@ const ALL_SAMPLE_TEXTS: readonly string[] = [...PLAIN_SAMPLES, ...SALTY_SAMPLES]
   (sample) => sample.text,
 );
 
-const AI_SAMPLES = [
-  'Придумай фразу про кота',
-  'Фраза про море и чайку',
-  'Что-нибудь про солёный суп',
-] as const;
-
 const DIRECTIONS: ReadonlyArray<{ value: TranslationDirection; label: string }> = [
   { value: 'to_salty', label: 'Обычный → Солёный' },
   { value: 'from_salty', label: 'Солёный → Обычный' },
@@ -67,10 +65,36 @@ interface CopyFeedback {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) {
-    return error.message;
+  if (error instanceof Error) {
+    const rawStatus = (error as unknown as { status?: unknown }).status;
+    const status = typeof rawStatus === 'number' ? rawStatus : null;
+    if (status === 503) {
+      return 'Помощник временно недоступен. Попробуй чуть позже.';
+    }
+    if (status === 502) {
+      return 'Не удалось получить ответ. Попробуй ещё раз.';
+    }
+    if (
+      status === null &&
+      /Не удалось подключиться|превысил таймаут|Failed to fetch|NetworkError/i.test(
+        error.message,
+      )
+    ) {
+      return 'Не удалось связаться с сервисом. Проверь соединение и попробуй ещё раз.';
+    }
+    if (error.message.trim()) {
+      return error.message
+        .replace(/^SaltTalk API:\s*/, '')
+        .replace(/\s*\(HTTP \d+[^)]*\)\.?$/, '');
+    }
   }
-  return 'Не удалось выполнить запрос. Попробуйте ещё раз.';
+  return 'Не удалось выполнить запрос. Попробуй ещё раз.';
+}
+
+function translationExplanation(direction: TranslationDirection): string {
+  return direction === 'to_salty'
+    ? 'Смысл фразы сохранился: после каждой гласной появилась вставка «с» и та же гласная.'
+    : 'Смысл фразы сохранился: вставки «с» и повтор гласной убраны, текст снова звучит обычно.';
 }
 
 export default function App() {
@@ -80,19 +104,29 @@ export default function App() {
   const [direction, setDirection] = useState<TranslationDirection>('to_salty');
   const [text, setText] = useState<string>('Мама мыла раму!');
   const [translated, setTranslated] = useState<string | null>(null);
+  const [translatedSource, setTranslatedSource] = useState<string | null>(null);
+  const [translatedDirection, setTranslatedDirection] =
+    useState<TranslationDirection>('to_salty');
+  const [resultVersion, setResultVersion] = useState(0);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
 
-  const [prompt, setPrompt] = useState<string>('Придумай фразу про кота');
+  const [prompt, setPrompt] = useState<string>('');
   const [aiResult, setAiResult] = useState<AiGenerateResponse | null>(null);
+  const [aiResultVersion, setAiResultVersion] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiComposerOpen, setAiComposerOpen] = useState(false);
 
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
+  const [agentY, setAgentY] = useState(0);
 
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const translateInputRef = useRef<TextInputInstance>(null);
   const aiPromptRef = useRef<TextInputInstance>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const resultScale = useRef(new Animated.Value(1)).current;
+  const aiScale = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     let active = true;
@@ -123,14 +157,29 @@ export default function App() {
     [],
   );
 
+  function animateScale(value: Animated.Value): void {
+    value.setValue(0.96);
+    Animated.spring(value, {
+      toValue: 1,
+      useNativeDriver: false,
+      speed: 20,
+      bounciness: 8,
+    }).start();
+  }
+
+  function resetTranslationResult(): void {
+    setTranslated(null);
+    setTranslatedSource(null);
+    setCopyFeedback((current) => (current?.target === 'translation' ? null : current));
+  }
+
   function chooseDirection(next: TranslationDirection): void {
     if (next === direction) {
       return;
     }
     setDirection(next);
-    setTranslated(null);
+    resetTranslationResult();
     setTranslateError(null);
-    setCopyFeedback((current) => (current?.target === 'translation' ? null : current));
     if (text === '' || ALL_SAMPLE_TEXTS.includes(text)) {
       setText(SAMPLES_BY_DIRECTION[next][0].text);
     }
@@ -145,9 +194,8 @@ export default function App() {
 
   function clearTranslator(): void {
     setText('');
-    setTranslated(null);
+    resetTranslationResult();
     setTranslateError(null);
-    setCopyFeedback((current) => (current?.target === 'translation' ? null : current));
     translateInputRef.current?.focus();
   }
 
@@ -158,12 +206,11 @@ export default function App() {
     }
   }
 
-  function clearAi(): void {
-    setPrompt('');
-    setAiResult(null);
-    setAiError(null);
-    setCopyFeedback((current) => (current?.target === 'ai' ? null : current));
-    aiPromptRef.current?.focus();
+  function toggleAiComposer(): void {
+    if (!aiComposerOpen && !prompt.trim() && text.trim()) {
+      setPrompt(text.trim());
+    }
+    setAiComposerOpen((open) => !open);
   }
 
   async function handleTranslate(): Promise<void> {
@@ -171,8 +218,8 @@ export default function App() {
       return;
     }
     if (!text.trim()) {
-      setTranslateError('Введите текст для перевода.');
-      setTranslated(null);
+      setTranslateError('Напиши фразу, которую нужно посолить.');
+      resetTranslationResult();
       translateInputRef.current?.focus();
       return;
     }
@@ -184,8 +231,12 @@ export default function App() {
       const response =
         direction === 'to_salty' ? await api.translate(text) : await api.decode(text);
       setTranslated(response.translated);
+      setTranslatedSource(text);
+      setTranslatedDirection(direction);
+      setResultVersion((value) => value + 1);
+      animateScale(resultScale);
     } catch (error) {
-      setTranslated(null);
+      resetTranslationResult();
       setTranslateError(errorMessage(error));
     } finally {
       setTranslating(false);
@@ -198,7 +249,7 @@ export default function App() {
       return;
     }
     if (!cleanedPrompt) {
-      setAiError('Напишите, о чём придумать солёную фразу.');
+      setAiError('Напиши тему или фразу, которую стоит улучшить с AI.');
       aiPromptRef.current?.focus();
       return;
     }
@@ -209,6 +260,8 @@ export default function App() {
     try {
       const response = await api.generateAi({ prompt: cleanedPrompt });
       setAiResult(response);
+      setAiResultVersion((value) => value + 1);
+      animateScale(aiScale);
     } catch (error) {
       setAiResult(null);
       setAiError(errorMessage(error));
@@ -241,18 +294,23 @@ export default function App() {
     copyFeedback?.target === 'translation' && copyFeedback.ok === false;
   const aiCopyFailed = copyFeedback?.target === 'ai' && copyFeedback.ok === false;
 
-  let statusLabel = 'Проверяем API…';
+  let statusLabel = 'Подключаемся...';
   let statusOk = true;
   if (healthFailed) {
-    statusLabel = 'API недоступен';
+    statusLabel = 'Помощник временно недоступен';
     statusOk = false;
   } else if (health) {
-    statusLabel = `API онлайн · AI: ${health.ai.provider}${health.ai.is_mock ? ' (mock)' : ''}`;
+    statusLabel = health.status === 'ok' ? 'Всё работает' : 'Помощник временно недоступен';
     statusOk = health.status === 'ok';
   }
+  const showDevDiagnostics =
+    process.env.NODE_ENV === 'development' &&
+    process.env.EXPO_PUBLIC_DEV_DIAGNOSTICS === '1';
 
   const translatorClearDisabled = !text && translated === null && !translateError;
-  const aiClearDisabled = !prompt && aiResult === null && !aiError;
+  const hasTranslation = translated !== null;
+  const resultPhraseLabel =
+    translatedDirection === 'to_salty' ? 'СОЛЁНАЯ ФРАЗА' : 'ОБЫЧНАЯ ФРАЗА';
 
   return (
     <SafeAreaProvider>
@@ -263,42 +321,100 @@ export default function App() {
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         >
           <ScrollView
+            ref={scrollRef}
             contentContainerStyle={styles.content}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
             <View style={styles.header}>
               <View style={styles.brandRow}>
-                <View style={styles.brandMark}>
-                  <Text style={styles.brandEmoji}>🧂</Text>
+                <View style={styles.brandMascot}>
+                  <Mascot size={38} />
                 </View>
-                <View>
-                  <Text style={styles.eyebrow}>DAY32 · M4</Text>
+                <View style={styles.brandCopy}>
                   <Text style={styles.title}>SaltTalk</Text>
+                  <Text style={styles.brandSubtitle}>Word Hacking Playground</Text>
                 </View>
               </View>
+
+              <View style={styles.topNavConsole}>
+                <View style={styles.consoleDotsRow}>
+                  <View style={[styles.consoleDot, styles.consoleDotCoral]} />
+                  <View style={[styles.consoleDot, styles.consoleDotYellow]} />
+                  <View style={[styles.consoleDot, styles.consoleDotCyan]} />
+                </View>
+                <View style={styles.topNav}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Перейти к переводчику"
+                    onPress={() => scrollRef.current?.scrollTo({ y: 0, animated: true })}
+                    style={({ pressed }) => [
+                      styles.navChip,
+                      styles.navChipTeal,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.navIndex}>01</Text>
+                    <Text style={styles.navChipTealText}>Переводчик</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Перейти к AI-помощнику"
+                    onPress={() =>
+                      scrollRef.current?.scrollTo({
+                        y: Math.max(0, agentY - 12),
+                        animated: true,
+                      })
+                    }
+                    style={({ pressed }) => [
+                      styles.navChip,
+                      styles.navChipLavender,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.navIndex}>02</Text>
+                    <Text style={styles.navChipLavenderText}>AI-помощник</Text>
+                  </Pressable>
+                </View>
+              </View>
+
               <View style={styles.statusRow}>
                 <View style={[styles.statusDot, !statusOk && styles.statusDotWarn]} />
                 <Text style={styles.statusText}>{statusLabel}</Text>
               </View>
-            </View>
 
-            <View style={styles.hero}>
-              <Text style={styles.kicker}>ПЕРЕВОДЧИК С ОБЫЧНОГО НА СОЛЁНЫЙ</Text>
-              <Text style={styles.headline}>Добавь щепотку соли в каждую гласную.</Text>
-              <Text style={styles.heroText}>
-                После каждой гласной — «с» и та же гласная. Согласные, пробелы, знаки, цифры и
-                эмодзи остаются на месте.{' '}
-                <Text style={styles.heroCode}>мама → масамаса</Text>
-              </Text>
+              <View style={styles.hero}>
+                <Text style={styles.kicker}>👾 KIDS CODING LAB</Text>
+                <Text style={styles.headline}>Привет, юный хакер! 👾</Text>
+                <Text style={styles.heroLead}>Готов взломать скучные слова?</Text>
+                <Text style={styles.heroText}>
+                  После каждой гласной — «с» и та же гласная. Согласные, пробелы, знаки, цифры
+                  и эмодзи остаются на месте.
+                </Text>
+                <View style={styles.heroHintRow}>
+                  <Text style={styles.heroCode}>мама → масамаса</Text>
+                  <Text style={styles.heroHintNote}>попробуй примеры ниже</Text>
+                </View>
+                <View style={styles.heroConsole}>
+                  <Text style={styles.heroConsolePrompt}>
+                    salt@lab:~$ <Text style={styles.heroConsoleCyan}>start hacking words</Text>
+                  </Text>
+                  <Text style={styles.heroConsoleOutput}>&gt; Солька на связи</Text>
+                </View>
+              </View>
             </View>
 
             <View style={styles.card}>
-              <View style={styles.cardAccent} />
+              <View style={[styles.cardAccent, styles.cardAccentTeal]} />
               <View style={styles.cardHeader}>
-                <View>
-                  <Text style={styles.cardIndex}>01</Text>
-                  <Text style={styles.cardTitle}>Переводчик</Text>
+                <View style={styles.cardTitleGroup}>
+                  <View style={[styles.stepBadge, styles.stepBadgeTeal]}>
+                    <Text style={styles.stepBadgeTealText}>01</Text>
+                  </View>
+                  <View style={styles.cardTitleCopy}>
+                    <Text style={styles.cardTitle}>Переводчик</Text>
+                    <Text style={styles.cardSubtitle}>Посолить текст</Text>
+                  </View>
                 </View>
                 <View style={styles.badge}>
                   <Text style={styles.badgeText}>без AI · точно</Text>
@@ -330,7 +446,7 @@ export default function App() {
 
               <View style={styles.fieldHead}>
                 <Text style={styles.fieldLabel}>
-                  {direction === 'to_salty' ? 'ОБЫЧНЫЙ ТЕКСТ' : 'СОЛЁНЫЙ ТЕКСТ'}
+                  {direction === 'to_salty' ? 'ОБЫЧНАЯ ФРАЗА' : 'СОЛЁНАЯ ФРАЗА'}
                 </Text>
                 <View style={styles.fieldTools}>
                   <Text style={styles.charCount}>
@@ -365,7 +481,7 @@ export default function App() {
                     ? 'Например: Мама мыла раму!'
                     : 'Например: Масамаса мысыласа расамусу!'
                 }
-                placeholderTextColor="#8fa0a3"
+                placeholderTextColor="#8FA0AD"
                 autoCapitalize="none"
                 autoCorrect={false}
                 textAlignVertical="top"
@@ -379,11 +495,8 @@ export default function App() {
                     accessibilityRole="button"
                     onPress={() => {
                       setText(sample.text);
-                      setTranslated(null);
+                      resetTranslationResult();
                       setTranslateError(null);
-                      setCopyFeedback((current) =>
-                        current?.target === 'translation' ? null : current,
-                      );
                     }}
                     style={({ pressed }) => [styles.chip, pressed && styles.chipPressed]}
                   >
@@ -407,7 +520,7 @@ export default function App() {
                   {translating ? <ActivityIndicator size="small" color="#ffffff" /> : null}
                   <Text style={styles.primaryButtonText}>
                     {translating
-                      ? 'Переводим…'
+                      ? 'Солим…'
                       : direction === 'to_salty'
                         ? 'Посолить текст'
                         : 'Вернуть обычный вид'}
@@ -418,13 +531,24 @@ export default function App() {
 
               {translateError ? <Text style={styles.errorBox}>{translateError}</Text> : null}
 
-              <View style={styles.resultPanel}>
+              <View
+                style={[styles.resultPanel, hasTranslation && styles.resultPanelActive]}
+              >
                 <View style={styles.resultHead}>
-                  <Text style={styles.resultLabel}>РЕЗУЛЬТАТ</Text>
-                  <View style={styles.resultHeadRight}>
-                    <Text style={styles.resultTag}>
-                      {direction === 'to_salty' ? 'обычный → солёный' : 'солёный → обычный'}
-                    </Text>
+                  <Text style={styles.resultTitle}>КАРТОЧКА РЕЗУЛЬТАТА</Text>
+                  <View style={styles.resultActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: aiComposerOpen }}
+                      onPress={toggleAiComposer}
+                      style={({ pressed }) => [
+                        styles.aiToggleButton,
+                        aiComposerOpen && styles.aiToggleButtonOpen,
+                        pressed && styles.aiToggleButtonPressed,
+                      ]}
+                    >
+                      <Text style={styles.aiToggleText}>✨ Улучшить с AI</Text>
+                    </Pressable>
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Копировать результат"
@@ -453,210 +577,188 @@ export default function App() {
                     </Pressable>
                   </View>
                 </View>
-                <Text
-                  selectable
-                  style={[styles.resultValue, translated === null && styles.resultPlaceholder]}
-                >
-                  {translated ?? 'Здесь появится перевод…'}
-                </Text>
+
+                {!hasTranslation ? (
+                  <View key={`empty-${direction}`} style={styles.resultEmpty}>
+                    <Text style={styles.resultEmptyIcon}>{translating ? '⚡' : '🧂'}</Text>
+                    <Text style={styles.resultEmptyText}>
+                      {translating
+                        ? 'Солька шифрует буквы...'
+                        : 'Пока пусто. Напиши фразу в поле выше и нажми «Посолить текст» — здесь появится солёная версия, оригинал и объяснение.'}
+                    </Text>
+                  </View>
+                ) : (
+                  <Animated.View
+                    key={`result-${resultVersion}`}
+                    style={[styles.resultContent, { transform: [{ scale: resultScale }] }]}
+                  >
+                    <View style={styles.resultMain}>
+                      <Text style={styles.resultLabel}>{resultPhraseLabel}</Text>
+                      <Text selectable style={styles.resultValue}>
+                        {translated}
+                      </Text>
+                    </View>
+                    <View style={styles.detailBox}>
+                      <Text style={styles.detailLabel}>ОРИГИНАЛ</Text>
+                      <Text selectable style={styles.detailText}>
+                        {translatedSource}
+                      </Text>
+                    </View>
+                    <View style={[styles.detailBox, styles.detailBoxExplained]}>
+                      <Text style={[styles.detailLabel, styles.detailLabelExplained]}>
+                        ОБЪЯСНЕНИЕ СМЫСЛА
+                      </Text>
+                      <Text style={styles.detailText}>
+                        {translationExplanation(translatedDirection)}
+                      </Text>
+                    </View>
+                  </Animated.View>
+                )}
+
                 {translationCopyFailed ? (
                   <Text style={styles.copyError}>
-                    Не удалось скопировать текст. Выделите его и скопируйте вручную.
+                    Не удалось скопировать текст. Выдели его и скопируй вручную.
                   </Text>
+                ) : null}
+
+                {aiComposerOpen ? (
+                  <View style={styles.aiInlineForm}>
+                    <View style={styles.aiInlineHead}>
+                      <View style={styles.aiInlineHeadCopy}>
+                        <Text style={styles.aiInlineTitle}>Улучшить с AI</Text>
+                        <Text style={styles.aiInlineHint}>
+                          AI-напарник предложит новый вариант фразы и объяснит смысл.
+                        </Text>
+                      </View>
+                      <Text style={styles.charCount}>
+                        {prompt.length} / {MAX_PROMPT_LENGTH.toLocaleString('ru-RU')}
+                      </Text>
+                    </View>
+                    <TextInput
+                      ref={aiPromptRef}
+                      style={[styles.textarea, styles.aiTextarea]}
+                      value={prompt}
+                      onChangeText={handlePromptChange}
+                      multiline
+                      maxLength={MAX_PROMPT_LENGTH}
+                      placeholder="Например: фраза про кота и море"
+                      placeholderTextColor="#8FA0AD"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      textAlignVertical="top"
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Улучшить с AI"
+                      accessibilityState={{ disabled: aiLoading, busy: aiLoading }}
+                      onPress={() => {
+                        void handleGenerateAi();
+                      }}
+                      disabled={aiLoading}
+                      style={({ pressed }) => [
+                        styles.aiInlineSubmit,
+                        pressed && styles.pressed,
+                        aiLoading && styles.disabled,
+                      ]}
+                    >
+                      <View style={styles.buttonLabelRow}>
+                        {aiLoading ? (
+                          <ActivityIndicator size="small" color={colors.ink} />
+                        ) : null}
+                        <Text style={styles.aiInlineSubmitText}>
+                          {aiLoading ? 'Улучшаем…' : 'Улучшить с AI'}
+                        </Text>
+                      </View>
+                    </Pressable>
+                    {aiError ? (
+                      <Text style={[styles.errorBox, styles.aiErrorBox]}>{aiError}</Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {aiResult ? (
+                  <Animated.View
+                    key={`ai-result-${aiResultVersion}`}
+                    style={[styles.aiGenerated, { transform: [{ scale: aiScale }] }]}
+                  >
+                    <View style={styles.aiGeneratedHead}>
+                      <View style={styles.aiGeneratedHeadCopy}>
+                        <Text style={styles.aiGeneratedKicker}>AI-ВАРИАНТ</Text>
+                        <Text style={styles.aiVariantChip}>от напарника</Text>
+                      </View>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Копировать солёную фразу"
+                        onPress={() => {
+                          void handleCopy('ai', aiResult.salty_phrase);
+                        }}
+                        style={({ pressed }) => [
+                          styles.copyButton,
+                          styles.copyButtonAi,
+                          aiCopied && styles.copyButtonCopied,
+                          pressed && styles.copyButtonPressed,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.copyButtonText,
+                            styles.copyButtonAiText,
+                            aiCopied && styles.copyButtonTextCopied,
+                          ]}
+                        >
+                          {aiCopied ? '✓ Скопировано' : 'Копировать фразу'}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    <View style={styles.resultMain}>
+                      <Text style={styles.resultLabel}>НА СОЛЁНОМ ЯЗЫКЕ</Text>
+                      <Text selectable style={styles.resultValue}>
+                        {aiResult.salty_phrase}
+                      </Text>
+                    </View>
+
+                    <View style={styles.detailBox}>
+                      <Text style={styles.detailLabel}>ОРИГИНАЛ</Text>
+                      <Text selectable style={styles.detailText}>
+                        {aiResult.plain_phrase}
+                      </Text>
+                    </View>
+
+                    <View style={[styles.detailBox, styles.detailBoxExplained]}>
+                      <Text style={[styles.detailLabel, styles.detailLabelExplained]}>
+                        ОБЪЯСНЕНИЕ СМЫСЛА
+                      </Text>
+                      <Text style={styles.detailText}>{aiResult.explanation}</Text>
+                    </View>
+
+                    {aiCopyFailed ? (
+                      <Text style={styles.copyError}>
+                        Не удалось скопировать фразу. Выдели её и скопируй вручную.
+                      </Text>
+                    ) : null}
+                  </Animated.View>
                 ) : null}
               </View>
             </View>
 
-            <View style={[styles.card, styles.aiCard]}>
-              <View style={[styles.cardAccent, styles.aiAccent]} />
-              <View style={styles.cardHeader}>
-                <View>
-                  <Text style={[styles.cardIndex, styles.aiCardIndex]}>02</Text>
-                  <Text style={styles.cardTitle}>AI-помощник</Text>
-                </View>
-                <View style={[styles.badge, styles.aiBadge]}>
-                  <Text style={[styles.badgeText, styles.aiBadgeText]}>через backend</Text>
-                </View>
-              </View>
-
-              <Text style={styles.cardNote}>
-                Придумает забавную фразу по теме, объяснит смысл и покажет перевод на солёный
-                язык. В AI уходит только текст этого запроса — через backend SaltTalk.
-              </Text>
-
-              <View style={styles.fieldHead}>
-                <Text style={styles.fieldLabel}>О ЧЁМ ПРИДУМАТЬ ФРАЗУ?</Text>
-                <View style={styles.fieldTools}>
-                  <Text style={styles.charCount}>
-                    {prompt.length} / {MAX_PROMPT_LENGTH.toLocaleString('ru-RU')}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ disabled: aiClearDisabled }}
-                    disabled={aiClearDisabled}
-                    hitSlop={8}
-                    onPress={clearAi}
-                    style={({ pressed }) => [
-                      styles.clearButton,
-                      aiClearDisabled && styles.clearButtonDisabled,
-                      pressed && styles.clearButtonPressed,
-                    ]}
-                  >
-                    <Text style={[styles.clearButtonText, styles.aiClearButtonText]}>
-                      Очистить
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-
-              <TextInput
-                ref={aiPromptRef}
-                style={[styles.textarea, styles.aiTextarea]}
-                value={prompt}
-                onChangeText={handlePromptChange}
-                multiline
-                maxLength={MAX_PROMPT_LENGTH}
-                placeholder="Например: придумай фразу про кота и море"
-                placeholderTextColor="#8fa0a3"
-                textAlignVertical="top"
-              />
-
-              <View style={styles.samples}>
-                {AI_SAMPLES.map((sample) => (
-                  <Pressable
-                    key={sample}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setPrompt(sample);
-                      setAiError(null);
-                    }}
-                    style={({ pressed }) => [
-                      styles.chip,
-                      styles.aiChip,
-                      pressed && styles.chipPressed,
-                    ]}
-                  >
-                    <Text style={[styles.chipText, styles.aiChipText]}>{sample}</Text>
-                  </Pressable>
-                ))}
-              </View>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ disabled: aiLoading, busy: aiLoading }}
-                onPress={handleGenerateAi}
-                disabled={aiLoading}
-                style={({ pressed }) => [
-                  styles.primaryButton,
-                  styles.aiButton,
-                  pressed && styles.pressed,
-                  aiLoading && styles.disabled,
-                ]}
-              >
-                <View style={styles.buttonLabelRow}>
-                  {aiLoading ? <ActivityIndicator size="small" color="#12313b" /> : null}
-                  <Text style={[styles.primaryButtonText, styles.aiButtonText]}>
-                    {aiLoading ? 'Придумываем…' : 'Позвать AI-помощника'}
-                  </Text>
-                </View>
-                {!aiLoading ? <Text style={styles.primaryButtonIcon}>✨</Text> : null}
-              </Pressable>
-
-              {aiError ? <Text style={styles.errorBox}>{aiError}</Text> : null}
-
-              {aiResult ? (
-                <View style={styles.aiResult}>
-                  <View style={styles.aiResultTop}>
-                    <View
-                      style={[
-                        styles.providerBadge,
-                        aiResult.is_mock ? styles.providerMock : styles.providerReal,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.providerText,
-                          aiResult.is_mock ? styles.providerMockText : styles.providerRealText,
-                        ]}
-                      >
-                        {aiResult.is_mock
-                          ? 'MOCK · без вызова AI-модели'
-                          : `AI · ${aiResult.provider} / ${aiResult.model}`}
-                      </Text>
-                    </View>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Копировать солёную фразу"
-                      onPress={() => {
-                        void handleCopy('ai', aiResult.salty_phrase);
-                      }}
-                      style={({ pressed }) => [
-                        styles.copyButton,
-                        styles.copyButtonAi,
-                        aiCopied && styles.copyButtonCopied,
-                        pressed && styles.copyButtonPressed,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.copyButtonText,
-                          styles.copyButtonAiText,
-                          aiCopied && styles.copyButtonTextCopied,
-                        ]}
-                      >
-                        {aiCopied ? '✓ Скопировано' : 'Копировать фразу'}
-                      </Text>
-                    </Pressable>
-                  </View>
-
-                  <View style={styles.providerMeta}>
-                    <Text style={styles.providerMetaItem}>provider: {aiResult.provider}</Text>
-                    <Text style={styles.providerMetaItem}>
-                      is_mock: {aiResult.is_mock ? 'true' : 'false'}
-                    </Text>
-                    <Text style={styles.providerMetaItem}>model: {aiResult.model}</Text>
-                  </View>
-
-                  <View>
-                    <Text style={styles.aiPhraseLabel}>НА СОЛЁНОМ ЯЗЫКЕ</Text>
-                    <Text selectable style={styles.aiPhrase}>
-                      {aiResult.salty_phrase}
-                    </Text>
-                  </View>
-
-                  <View style={styles.detailBox}>
-                    <Text style={styles.detailLabel}>ОБЫЧНАЯ ФРАЗА</Text>
-                    <Text selectable style={styles.detailText}>
-                      {aiResult.plain_phrase}
-                    </Text>
-                  </View>
-
-                  <View style={styles.detailBox}>
-                    <Text style={styles.detailLabel}>СМЫСЛ</Text>
-                    <Text selectable style={styles.detailText}>
-                      {aiResult.explanation}
-                    </Text>
-                  </View>
-
-                  {aiResult.notice ? (
-                    <Text style={styles.mockNotice}>{aiResult.notice}</Text>
-                  ) : null}
-
-                  {aiCopyFailed ? (
-                    <Text style={styles.copyError}>
-                      Не удалось скопировать фразу. Выделите её и скопируйте вручную.
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
+            <View onLayout={(event) => setAgentY(event.nativeEvent.layout.y)}>
+              <AgentPanel />
             </View>
 
-            <AgentPanel />
-
             <Text style={styles.footer}>
-              SaltTalk · Day32 · M4 · Детерминированный перевод работает без AI · ключи
-              моделей — только на backend
+              🧂 SaltTalk · Word Hacking Playground{'\n'}Солька на связи · экспериментируй
+              со словами
             </Text>
+
+            {showDevDiagnostics ? (
+              <View style={styles.devDiagnostics}>
+                <Text style={styles.devDiagnosticsTitle}>DEV DIAGNOSTICS</Text>
+                <Text selectable style={styles.devDiagnosticsText}>
+                  {JSON.stringify(health, null, 2)}
+                </Text>
+              </View>
+            ) : null}
           </ScrollView>
         </KeyboardAvoidingView>
       </SafeAreaView>
@@ -667,7 +769,7 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: {
     flex: 1,
-    backgroundColor: '#f4eedf',
+    backgroundColor: colors.cream,
   },
   flex: {
     flex: 1,
@@ -676,210 +778,369 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 720,
     alignSelf: 'center',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 14,
-    paddingBottom: 40,
+    paddingBottom: 36,
   },
+  pressed: {
+    opacity: 0.88,
+  },
+  disabled: {
+    opacity: 0.62,
+  },
+
   header: {
-    gap: 12,
-    marginBottom: 24,
+    gap: 11,
+    marginBottom: 20,
   },
   brandRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 11,
   },
-  brandMark: {
-    width: 48,
-    height: 48,
+  brandMascot: {
+    width: 52,
+    height: 56,
     borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#ffe9bd',
-    borderWidth: 1,
-    borderColor: '#ffffff',
+    backgroundColor: '#FFE6A3',
+    borderWidth: 2,
+    borderColor: colors.white,
   },
-  brandEmoji: {
-    fontSize: 25,
+  brandCopy: {
+    flexShrink: 1,
   },
-  eyebrow: {
-    fontSize: 10,
+  brandSubtitle: {
+    fontSize: 10.5,
     fontWeight: '800',
-    letterSpacing: 1.4,
-    color: '#b5482d',
-    marginBottom: 2,
+    letterSpacing: 0.4,
+    color: colors.tealDark,
+    marginTop: 1,
   },
   title: {
-    fontSize: 24,
-    fontWeight: '800',
+    fontSize: 26,
+    fontWeight: '900',
     letterSpacing: -0.6,
-    color: '#12313b',
+    color: colors.ink,
+  },
+  topNavConsole: {
+    backgroundColor: colors.navy,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    borderColor: 'rgba(50,199,230,0.24)',
+    padding: 8,
+    gap: 7,
+  },
+  consoleDotsRow: {
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 3,
+  },
+  consoleDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 2,
+  },
+  consoleDotCoral: {
+    backgroundColor: colors.coral,
+  },
+  consoleDotYellow: {
+    backgroundColor: colors.yellow,
+  },
+  consoleDotCyan: {
+    backgroundColor: colors.cyan,
+  },
+  topNav: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  navChip: {
+    flex: 1,
+    minWidth: 130,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+  },
+  navChipTeal: {
+    backgroundColor: 'rgba(50,199,230,0.14)',
+    borderColor: 'rgba(50,199,230,0.55)',
+  },
+  navChipLavender: {
+    backgroundColor: 'rgba(155,140,255,0.16)',
+    borderColor: 'rgba(155,140,255,0.55)',
+  },
+  navIndex: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: colors.ink,
+    backgroundColor: colors.paper,
+    borderRadius: 6,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    overflow: 'hidden',
+  },
+  navChipTealText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#D6FAFF',
+  },
+  navChipLavenderText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#E2DEFF',
   },
   statusRow: {
     alignSelf: 'flex-start',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 7,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,253,248,0.82)',
-    borderWidth: 1,
-    borderColor: '#ffffff',
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(255,253,247,0.88)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(23,50,77,0.1)',
   },
   statusDot: {
     width: 8,
     height: 8,
-    borderRadius: 4,
-    backgroundColor: '#23a07c',
+    borderRadius: 3,
+    backgroundColor: '#23A07C',
   },
   statusDotWarn: {
-    backgroundColor: '#d99a1f',
+    backgroundColor: '#D99A1F',
   },
   statusText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#12313b',
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: colors.ink,
   },
+
   hero: {
-    marginBottom: 22,
+    marginTop: 4,
+    marginBottom: 18,
   },
   kicker: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 1.1,
-    color: '#0a5d61',
-    marginBottom: 9,
+    alignSelf: 'flex-start',
+    fontSize: 10,
+    fontWeight: '900',
+    letterSpacing: 0.9,
+    color: '#7A5A00',
+    backgroundColor: colors.yellowSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,212,59,0.62)',
+    borderRadius: radii.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginBottom: 10,
+    overflow: 'hidden',
   },
   headline: {
-    fontSize: 34,
-    lineHeight: 37,
+    fontSize: 29,
+    lineHeight: 32,
+    fontWeight: '900',
+    letterSpacing: -1,
+    color: colors.ink,
+    marginBottom: 5,
+  },
+  headlineAccent: {
+    color: colors.tealDark,
+  },
+  heroLead: {
+    fontSize: 16,
+    lineHeight: 21,
     fontWeight: '800',
-    letterSpacing: -1.3,
-    color: '#12313b',
-    marginBottom: 12,
+    color: colors.tealDark,
+    marginBottom: 8,
   },
   heroText: {
-    fontSize: 15,
-    lineHeight: 23,
-    color: '#39545c',
+    fontSize: 14.5,
+    lineHeight: 21.5,
+    color: colors.inkSoft,
+  },
+  heroHintRow: {
+    marginTop: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
   },
   heroCode: {
+    fontSize: 12,
     fontWeight: '800',
-    color: '#0a5d61',
-  },
-  card: {
-    backgroundColor: '#fffdf8',
-    borderRadius: 26,
-    padding: 20,
-    marginBottom: 18,
-    borderWidth: 1,
-    borderColor: '#ffffff',
+    color: colors.tealDark,
+    backgroundColor: colors.paper,
+    borderWidth: 1.5,
+    borderColor: 'rgba(15,155,142,0.24)',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     overflow: 'hidden',
-    shadowColor: '#12313b',
+  },
+  heroHintNote: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.muted,
+  },
+  heroConsole: {
+    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 14,
+    backgroundColor: colors.navy,
+    borderWidth: 1.5,
+    borderColor: 'rgba(50,199,230,0.24)',
+    gap: 3,
+  },
+  heroConsolePrompt: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: colors.cyan,
+  },
+  heroConsoleCyan: {
+    color: colors.yellow,
+  },
+  heroConsoleOutput: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: '#BFE9F2',
+  },
+
+  card: {
+    backgroundColor: colors.paper,
+    borderRadius: radii.card,
+    padding: 18,
+    marginBottom: 16,
+    borderWidth: 1.5,
+    borderColor: 'rgba(23,50,77,0.1)',
+    overflow: 'hidden',
+    shadowColor: colors.ink,
     shadowOpacity: 0.1,
     shadowRadius: 22,
-    shadowOffset: { width: 0, height: 12 },
+    shadowOffset: { width: 0, height: 10 },
     elevation: 4,
-  },
-  aiCard: {
-    marginBottom: 22,
   },
   cardAccent: {
     position: 'absolute',
     top: 0,
     left: 0,
     right: 0,
-    height: 5,
-    backgroundColor: '#0e7c7b',
+    height: 6,
   },
-  aiAccent: {
-    backgroundColor: '#ff8b62',
+  cardAccentTeal: {
+    backgroundColor: colors.teal,
   },
   cardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
-    gap: 10,
-    marginBottom: 18,
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 14,
   },
-  cardIndex: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1.5,
-    color: '#0e7c7b',
-    marginBottom: 4,
+  cardTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    flexShrink: 1,
   },
-  aiCardIndex: {
-    color: '#b5482d',
+  cardTitleCopy: {
+    flexShrink: 1,
+  },
+  stepBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+  },
+  stepBadgeTeal: {
+    backgroundColor: colors.navy,
+    borderColor: colors.navy,
+  },
+  stepBadgeTealText: {
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.cyan,
   },
   cardTitle: {
-    fontSize: 23,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    color: '#12313b',
+    fontSize: 21,
+    fontWeight: '900',
+    letterSpacing: -0.5,
+    color: colors.ink,
+  },
+  cardSubtitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.muted,
+    marginTop: 1,
   },
   badge: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#e8f5f1',
-    borderWidth: 1,
-    borderColor: '#c5e7dd',
-  },
-  aiBadge: {
-    backgroundColor: '#fff1e9',
-    borderColor: '#f6d1c1',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(15,155,142,0.26)',
   },
   badgeText: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 9,
+    fontWeight: '900',
     letterSpacing: 0.4,
-    color: '#0b6659',
+    color: colors.tealDark,
     textTransform: 'uppercase',
   },
-  aiBadgeText: {
-    color: '#a64026',
-  },
+
   segmented: {
     flexDirection: 'row',
     gap: 4,
-    padding: 5,
-    borderRadius: 16,
-    backgroundColor: '#edf1ea',
-    marginBottom: 18,
+    padding: 4,
+    borderRadius: 15,
+    backgroundColor: '#EEF3F2',
+    borderWidth: 1.5,
+    borderColor: 'rgba(23,50,77,0.08)',
+    marginBottom: 14,
   },
   toggleButton: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 10,
-    paddingHorizontal: 6,
-    borderRadius: 12,
+    paddingHorizontal: 5,
+    borderRadius: 11,
   },
   toggleButtonActive: {
-    backgroundColor: '#12313b',
+    backgroundColor: colors.tealDark,
   },
   toggleButtonPressed: {
-    backgroundColor: 'rgba(18,49,59,0.07)',
+    backgroundColor: 'rgba(23,50,77,0.07)',
   },
   toggleText: {
-    fontSize: 12.5,
-    lineHeight: 16,
-    fontWeight: '700',
+    fontSize: 12,
+    lineHeight: 15,
+    fontWeight: '800',
     textAlign: 'center',
-    color: '#5d7379',
+    color: colors.muted,
   },
   toggleTextActive: {
-    color: '#fffdf8',
+    color: colors.white,
   },
+
   fieldHead: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     flexWrap: 'wrap',
     gap: 6,
-    marginBottom: 7,
+    marginBottom: 6,
   },
   fieldTools: {
     flexDirection: 'row',
@@ -887,16 +1148,15 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   fieldLabel: {
-    fontSize: 10.5,
-    fontWeight: '800',
+    fontSize: 10,
+    fontWeight: '900',
     letterSpacing: 0.9,
-    color: '#5d7379',
+    color: colors.inkSoft,
   },
   charCount: {
-    fontSize: 10.5,
-    fontWeight: '600',
-    color: '#849699',
-    fontVariant: ['tabular-nums'],
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#8293A5',
   },
   clearButton: {
     paddingHorizontal: 7,
@@ -904,130 +1164,113 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   clearButtonPressed: {
-    backgroundColor: 'rgba(14,124,123,0.09)',
+    backgroundColor: 'rgba(15,155,142,0.1)',
   },
   clearButtonDisabled: {
     opacity: 0.38,
   },
   clearButtonText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0a5d61',
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: colors.tealDark,
   },
-  aiClearButtonText: {
-    color: '#a64026',
-  },
+
   textarea: {
-    minHeight: 148,
+    minHeight: 140,
     borderWidth: 1.5,
-    borderColor: 'rgba(18,49,59,0.12)',
+    borderColor: colors.line,
     borderRadius: 16,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
     fontSize: 16,
-    lineHeight: 23,
-    color: '#12313b',
-    backgroundColor: '#fffefb',
+    lineHeight: 22,
+    color: colors.ink,
+    backgroundColor: '#FFFEFB',
     textAlignVertical: 'top',
-  },
-  aiTextarea: {
-    minHeight: 96,
   },
   samples: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 7,
-    marginTop: 11,
-    marginBottom: 16,
+    marginTop: 10,
+    marginBottom: 14,
   },
   samplesLabel: {
-    fontSize: 12,
-    color: '#5d7379',
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.muted,
   },
   chip: {
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: 'rgba(18,49,59,0.12)',
-    backgroundColor: '#ffffff',
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: colors.white,
   },
   chipPressed: {
-    backgroundColor: '#eef6f3',
+    backgroundColor: colors.tealSoft,
   },
   chipText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#0a5d61',
+    fontSize: 12,
+    fontWeight: '800',
+    color: colors.tealDark,
   },
-  aiChip: {
-    maxWidth: '100%',
-  },
-  aiChipText: {
-    color: '#91402a',
-  },
+
   primaryButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
-    paddingHorizontal: 17,
+    paddingHorizontal: 16,
     paddingVertical: 14,
-    borderRadius: 16,
-    backgroundColor: '#0a5d61',
-  },
-  aiButton: {
-    backgroundColor: '#ffd166',
+    borderRadius: radii.control,
+    backgroundColor: colors.tealDark,
   },
   buttonLabelRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 9,
+    gap: 8,
     flexShrink: 1,
   },
   primaryButtonText: {
     flexShrink: 1,
-    fontSize: 15.5,
-    fontWeight: '800',
-    color: '#ffffff',
-  },
-  aiButtonText: {
-    color: '#12313b',
+    fontSize: 15,
+    fontWeight: '900',
+    color: colors.white,
   },
   primaryButtonIcon: {
     fontSize: 18,
     lineHeight: 20,
-    color: '#ffffff',
+    fontWeight: '900',
+    color: colors.white,
   },
-  pressed: {
-    opacity: 0.86,
-  },
-  disabled: {
-    opacity: 0.65,
-  },
+
   errorBox: {
-    marginTop: 13,
-    paddingHorizontal: 13,
-    paddingVertical: 10,
-    borderRadius: 13,
-    backgroundColor: '#fff0ec',
-    borderWidth: 1,
-    borderColor: 'rgba(201,72,45,0.25)',
-    color: '#93301b',
-    fontSize: 13.5,
-    lineHeight: 19,
+    marginTop: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: colors.coralSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(201,72,45,0.24)',
+    color: colors.danger,
+    fontSize: 12.5,
+    lineHeight: 18,
     overflow: 'hidden',
   },
+
   resultPanel: {
-    marginTop: 18,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    minHeight: 126,
-    borderRadius: 19,
-    backgroundColor: '#ecf8f5',
-    borderWidth: 1,
-    borderColor: 'rgba(14,124,123,0.18)',
+    marginTop: 15,
+    padding: 12,
+    borderRadius: radii.panel,
+    backgroundColor: '#F0FBF6',
+    borderWidth: 1.5,
+    borderColor: 'rgba(15,155,142,0.22)',
+  },
+  resultPanelActive: {
+    borderColor: 'rgba(15,155,142,0.36)',
   },
   resultHead: {
     flexDirection: 'row',
@@ -1036,205 +1279,278 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 8,
   },
-  resultHeadRight: {
+  resultTitle: {
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.9,
+    color: colors.tealDark,
+  },
+  resultActions: {
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
     gap: 6,
   },
-  resultLabel: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    letterSpacing: 1.1,
-    color: '#0a5d61',
+  aiToggleButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,122,89,0.35)',
+    backgroundColor: colors.yellowSoft,
   },
-  resultTag: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#5d7379',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.75)',
-    overflow: 'hidden',
+  aiToggleButtonOpen: {
+    backgroundColor: colors.white,
+    borderColor: 'rgba(255,122,89,0.62)',
+  },
+  aiToggleButtonPressed: {
+    opacity: 0.8,
+  },
+  aiToggleText: {
+    fontSize: 11,
+    fontWeight: '900',
+    color: '#8A481F',
   },
   copyButton: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: 'rgba(14,124,123,0.25)',
-    backgroundColor: 'rgba(255,255,255,0.86)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: 'rgba(15,155,142,0.26)',
+    backgroundColor: colors.white,
   },
   copyButtonDisabled: {
-    opacity: 0.4,
+    opacity: 0.42,
   },
   copyButtonPressed: {
-    backgroundColor: '#ffffff',
+    backgroundColor: colors.tealSoft,
   },
   copyButtonCopied: {
-    backgroundColor: '#dff5ea',
-    borderColor: '#9ad8bd',
+    backgroundColor: '#D9F7E8',
+    borderColor: '#7BD4AD',
   },
   copyButtonText: {
     fontSize: 11,
-    lineHeight: 15,
-    fontWeight: '800',
-    color: '#0a5d61',
+    lineHeight: 14,
+    fontWeight: '900',
+    color: colors.tealDark,
   },
   copyButtonTextCopied: {
-    color: '#0a6650',
+    color: colors.success,
   },
   copyButtonAi: {
-    borderColor: 'rgba(255,123,90,0.3)',
+    borderColor: 'rgba(255,122,89,0.32)',
   },
   copyButtonAiText: {
-    color: '#91402a',
+    color: '#91402A',
   },
   copyError: {
-    marginTop: 10,
-    paddingHorizontal: 11,
+    marginTop: 9,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     borderRadius: 11,
-    backgroundColor: '#fff0ec',
-    borderWidth: 1,
-    borderColor: 'rgba(201,72,45,0.25)',
-    color: '#93301b',
-    fontSize: 12.5,
-    lineHeight: 18,
+    backgroundColor: colors.coralSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(201,72,45,0.24)',
+    color: colors.danger,
+    fontSize: 12,
+    lineHeight: 17,
     overflow: 'hidden',
   },
-  resultValue: {
+  resultEmpty: {
     marginTop: 11,
-    fontSize: 18,
-    lineHeight: 26,
-    fontWeight: '700',
-    color: '#12313b',
+    padding: 11,
+    borderRadius: 13,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(15,155,142,0.28)',
+    backgroundColor: 'rgba(255,255,255,0.6)',
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
   },
-  resultPlaceholder: {
-    fontWeight: '400',
-    color: '#85999d',
-  },
-  cardNote: {
-    marginBottom: 16,
-    fontSize: 14,
+  resultEmptyIcon: {
+    fontSize: 17,
     lineHeight: 21,
-    color: '#5d7379',
   },
-  aiResult: {
-    gap: 11,
-    marginTop: 18,
-    paddingTop: 17,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(18,49,59,0.16)',
+  resultEmptyText: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: colors.muted,
+  },
+  resultContent: {
+    gap: 9,
+    marginTop: 11,
+  },
+  resultMain: {
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 14,
+    backgroundColor: colors.yellowSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,212,59,0.58)',
+  },
+  resultLabel: {
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+    color: '#806016',
+    marginBottom: 4,
+  },
+  resultValue: {
+    fontSize: 17,
+    lineHeight: 24,
+    fontWeight: '800',
+    color: colors.ink,
+  },
+  detailBox: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 13,
+    backgroundColor: 'rgba(23,50,77,0.04)',
+    borderWidth: 1,
+    borderColor: 'rgba(23,50,77,0.06)',
+  },
+  detailBoxExplained: {
+    backgroundColor: colors.skySoft,
+    borderColor: 'rgba(86,184,230,0.3)',
+  },
+  detailLabel: {
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+    color: colors.inkSoft,
+    marginBottom: 3,
+  },
+  detailLabelExplained: {
+    color: '#216F96',
+  },
+  detailText: {
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: colors.inkSoft,
+  },
+
+  aiInlineForm: {
+    marginTop: 11,
+    padding: 11,
+    borderRadius: 15,
+    backgroundColor: '#FFF8E9',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,122,89,0.24)',
+  },
+  aiInlineHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 9,
+  },
+  aiInlineHeadCopy: {
+    flex: 1,
+  },
+  aiInlineTitle: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: '#8A481F',
+    marginBottom: 2,
+  },
+  aiInlineHint: {
+    fontSize: 11.5,
+    lineHeight: 17,
+    color: colors.muted,
+  },
+  aiTextarea: {
+    minHeight: 80,
+    borderRadius: 13,
+    fontSize: 14.5,
+  },
+  aiInlineSubmit: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 13,
+    backgroundColor: colors.yellow,
+  },
+  aiInlineSubmitText: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: colors.ink,
+  },
+  aiErrorBox: {
+    marginTop: 8,
+  },
+  aiGenerated: {
+    gap: 9,
+    marginTop: 11,
+    paddingTop: 11,
+    borderTopWidth: 1.5,
+    borderTopColor: 'rgba(23,50,77,0.16)',
     borderStyle: 'dashed',
   },
-  aiResultTop: {
+  aiGeneratedHead: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     flexWrap: 'wrap',
     gap: 8,
   },
-  providerBadge: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  providerMock: {
-    backgroundColor: '#fff2cc',
-    borderColor: '#efd383',
-  },
-  providerReal: {
-    backgroundColor: '#e3f5ee',
-    borderColor: '#b4dfd0',
-  },
-  providerText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
-  },
-  providerMockText: {
-    color: '#754900',
-  },
-  providerRealText: {
-    color: '#0a5d50',
-  },
-  providerMeta: {
+  aiGeneratedHeadCopy: {
     flexDirection: 'row',
+    alignItems: 'center',
     flexWrap: 'wrap',
     gap: 6,
+    flexShrink: 1,
   },
-  providerMetaItem: {
-    paddingHorizontal: 8,
+  aiGeneratedKicker: {
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+    color: '#91402A',
+  },
+  aiVariantChip: {
+    fontSize: 8.5,
+    fontWeight: '900',
+    color: '#91402A',
+    backgroundColor: colors.yellowSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,122,89,0.25)',
+    borderRadius: radii.pill,
+    paddingHorizontal: 7,
     paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: 'rgba(18,49,59,0.045)',
-    borderWidth: 1,
-    borderColor: 'rgba(18,49,59,0.07)',
-    color: '#53696f',
-    fontSize: 10.5,
-    lineHeight: 14,
     overflow: 'hidden',
   },
-  aiPhraseLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    letterSpacing: 0.9,
-    color: '#8a5a12',
-    marginBottom: 5,
-    marginLeft: 2,
-  },
-  aiPhrase: {
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderRadius: 17,
-    backgroundColor: '#fff8e5',
-    borderWidth: 1,
-    borderColor: '#f1dca4',
-    color: '#12313b',
-    fontSize: 19,
-    lineHeight: 27,
-    fontWeight: '800',
-  },
-  detailBox: {
-    paddingHorizontal: 13,
-    paddingVertical: 10,
-    borderRadius: 13,
-    backgroundColor: 'rgba(18,49,59,0.04)',
-  },
-  detailLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    letterSpacing: 0.9,
-    color: '#5d7379',
-    marginBottom: 4,
-  },
-  detailText: {
-    fontSize: 14,
-    lineHeight: 21,
-    color: '#12313b',
-  },
-  mockNotice: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
-    backgroundColor: '#fff8e1',
-    borderWidth: 1,
-    borderColor: '#e5c77a',
-    borderStyle: 'dashed',
-    color: '#754900',
-    fontSize: 12.5,
-    lineHeight: 18,
-    overflow: 'hidden',
-  },
+
   footer: {
     textAlign: 'center',
-    fontSize: 11.5,
+    fontSize: 11,
     lineHeight: 17,
-    color: '#5d7379',
+    color: colors.muted,
+    marginTop: 4,
+  },
+  devDiagnostics: {
+    marginTop: 12,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: colors.navy,
+    borderWidth: 1.5,
+    borderColor: 'rgba(50,199,230,0.24)',
+  },
+  devDiagnosticsTitle: {
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 1,
+    color: colors.cyan,
+    marginBottom: 4,
+  },
+  devDiagnosticsText: {
+    fontSize: 9,
+    lineHeight: 13,
+    color: '#D7F6FF',
+    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
   },
 });

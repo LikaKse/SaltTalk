@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..ai.base import ToolDefinition
+from ..monitoring.observer import AgentObserver, ObserverArgs
 from ..rag import DEFAULT_KNOWLEDGE_DIR, KnowledgeRetriever, RetrievalError
 from ..salt import decode_salty, encode_salty
 from ..schemas import MAX_TEXT_LENGTH
@@ -192,6 +193,7 @@ def decode_text(args: DecodeTextArgs) -> dict[str, Any]:
 def build_default_tool_registry(
     storage: SQLiteStorage | None = None,
     retriever: KnowledgeRetriever | None = None,
+    observer: AgentObserver | None = None,
 ) -> ToolRegistry:
     resolved_retriever = retriever or KnowledgeRetriever(DEFAULT_KNOWLEDGE_DIR)
 
@@ -323,4 +325,25 @@ def build_default_tool_registry(
             requires_confirmation=True,
         )
     )
+    if observer is not None:
+
+        def monitoring_observer_handler(args: ObserverArgs) -> dict[str, Any]:
+            return observer.build_report(args)
+
+        registry.register(
+            ToolSpec(
+                name="monitoring_observer",
+                description=(
+                    "Observer: возвращает фактические агрегированные метрики SaltTalk за "
+                    "период (не более 7 дней): запросы, ошибки, долю ошибок, токены, "
+                    "оценочную стоимость, время ответа, повторы, самые дорогие/медленные "
+                    "запросы, инструменты и сравнение с предыдущим периодом. Используй для "
+                    "вопросов о состоянии, стоимости, производительности и ошибках сервиса; "
+                    "отвечай только по полученным данным и указывай период."
+                ),
+                args_model=ObserverArgs,
+                handler=monitoring_observer_handler,
+                read_only=True,
+            )
+        )
     return registry

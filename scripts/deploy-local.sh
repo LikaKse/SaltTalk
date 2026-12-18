@@ -151,6 +151,60 @@ fi
 
 export HTTP_PORT="$PORT"
 
+pick_free_port() {
+  local label="$1"
+  local requested="$2"
+  if ! [[ "$requested" =~ ^[0-9]+$ ]] || [[ "$requested" -lt 1 ]] || [[ "$requested" -gt 65535 ]]; then
+    echo "Ошибка: некорректный ${label}=${requested}" >&2
+    return 1
+  fi
+  if ! port_in_use "$requested"; then
+    printf '%s' "$requested"
+    return 0
+  fi
+  local offset candidate
+  for offset in $(seq 1 20); do
+    candidate=$((requested + offset))
+    if [[ "$candidate" -gt 65535 ]]; then
+      break
+    fi
+    if ! port_in_use "$candidate"; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  echo "Ошибка: не найден свободный порт для ${label} в диапазоне ${requested}..$((requested + 20))." >&2
+  return 1
+}
+
+resolve_monitoring_port() {
+  local service="$1"
+  local container_port="$2"
+  local env_name="$3"
+  local default_port="$4"
+  local existing=""
+  if docker compose -f "$ROOT_DIR/docker-compose.yml" ps --status running --services 2>/dev/null | grep -qx "$service"; then
+    existing="$(docker compose -f "$ROOT_DIR/docker-compose.yml" port "$service" "$container_port" 2>/dev/null | head -n 1 | awk -F: '{print $NF}' || true)"
+  fi
+  if [[ -n "$existing" ]]; then
+    printf '%s' "$existing"
+    return 0
+  fi
+  local requested="${!env_name:-$(read_env_value "$env_name")}"
+  requested="${requested:-$default_port}"
+  local chosen
+  chosen="$(pick_free_port "$env_name" "$requested")"
+  if [[ "$chosen" != "$requested" ]]; then
+    echo "Порт ${requested} для ${env_name} занят, использую ${chosen}." >&2
+  fi
+  printf '%s' "$chosen"
+}
+
+PROMETHEUS_PORT_VALUE="$(resolve_monitoring_port prometheus 9090 PROMETHEUS_PORT 9090)"
+GRAFANA_PORT_VALUE="$(resolve_monitoring_port grafana 3000 GRAFANA_PORT 3000)"
+export PROMETHEUS_PORT="$PROMETHEUS_PORT_VALUE"
+export GRAFANA_PORT="$GRAFANA_PORT_VALUE"
+
 echo "Сборка и запуск SaltTalk (Docker Compose) на порту ${PORT}..."
 if [[ "$NO_BUILD" -eq 1 ]]; then
   docker compose -f "$ROOT_DIR/docker-compose.yml" up -d --remove-orphans
@@ -183,6 +237,45 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
+MONITORING_BIND_VALUE="${MONITORING_BIND:-$(read_env_value MONITORING_BIND)}"
+MONITORING_BIND_VALUE="${MONITORING_BIND_VALUE:-127.0.0.1}"
+MONITORING_CHECK_HOST="127.0.0.1"
+if [[ "$MONITORING_BIND_VALUE" != "127.0.0.1" && "$MONITORING_BIND_VALUE" != "0.0.0.0" ]]; then
+  MONITORING_CHECK_HOST="$MONITORING_BIND_VALUE"
+fi
+
+PROMETHEUS_READY=0
+for _ in $(seq 1 120); do
+  if curl -fsS --max-time 2 "http://${MONITORING_CHECK_HOST}:${PROMETHEUS_PORT}/-/ready" >/dev/null 2>&1; then
+    PROMETHEUS_READY=1
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$PROMETHEUS_READY" -ne 1 ]]; then
+  echo "Prometheus не прошёл readiness-check за 120 секунд." >&2
+  docker compose -f "$ROOT_DIR/docker-compose.yml" ps >&2 || true
+  docker compose -f "$ROOT_DIR/docker-compose.yml" logs --tail=80 prometheus >&2 || true
+  exit 1
+fi
+
+GRAFANA_READY=0
+for _ in $(seq 1 120); do
+  if curl -fsS --max-time 2 "http://${MONITORING_CHECK_HOST}:${GRAFANA_PORT}/api/health" >/dev/null 2>&1; then
+    GRAFANA_READY=1
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$GRAFANA_READY" -ne 1 ]]; then
+  echo "Grafana не прошла health-check за 120 секунд." >&2
+  docker compose -f "$ROOT_DIR/docker-compose.yml" ps >&2 || true
+  docker compose -f "$ROOT_DIR/docker-compose.yml" logs --tail=80 grafana >&2 || true
+  exit 1
+fi
+
 LAN_IP_VALUE="$(detect_lan_ip || true)"
 
 echo
@@ -196,6 +289,8 @@ if [[ -n "$LAN_IP_VALUE" ]]; then
 else
   echo "  LAN IP не определён. Задайте LAN_IP=<ip> и проверьте сеть вручную."
 fi
+echo "  Prometheus:      http://localhost:${PROMETHEUS_PORT}"
+echo "  Grafana:         http://localhost:${GRAFANA_PORT} (доступ только с localhost по умолчанию)"
 echo "  Остановка:       ./scripts/stop-local.sh"
 echo
 echo "Если телефон не открывает страницу: убедитесь, что он в той же Wi-Fi сети,"

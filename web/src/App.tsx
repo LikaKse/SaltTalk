@@ -10,6 +10,7 @@ import type {
 import { api } from './api';
 import { AgentPanel } from './AgentPanel';
 import { copyToClipboard } from './clipboard';
+import { Mascot } from './Mascot';
 
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_PROMPT_LENGTH = 1_000;
@@ -35,12 +36,6 @@ const ALL_SAMPLE_TEXTS: readonly string[] = [...PLAIN_SAMPLES, ...SALTY_SAMPLES]
   (sample) => sample.text,
 );
 
-const AI_SAMPLES = [
-  'Придумай фразу про кота',
-  'Фраза про море и чайку',
-  'Что-нибудь про солёный суп',
-] as const;
-
 type HealthState =
   | { kind: 'loading' }
   | { kind: 'ready'; data: HealthResponse }
@@ -58,14 +53,40 @@ function cx(...values: Array<string | false | null | undefined>): string {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) {
-    return error.message;
+  if (error instanceof Error) {
+    const rawStatus = (error as unknown as { status?: unknown }).status;
+    const status = typeof rawStatus === 'number' ? rawStatus : null;
+    if (status === 503) {
+      return 'Помощник временно недоступен. Попробуй чуть позже.';
+    }
+    if (status === 502) {
+      return 'Не удалось получить ответ. Попробуй ещё раз.';
+    }
+    if (
+      status === null &&
+      /Не удалось подключиться|превысил таймаут|Failed to fetch|NetworkError/i.test(
+        error.message,
+      )
+    ) {
+      return 'Не удалось связаться с сервисом. Проверь соединение и попробуй ещё раз.';
+    }
+    if (error.message.trim()) {
+      return error.message
+        .replace(/^SaltTalk API:\s*/, '')
+        .replace(/\s*\(HTTP \d+[^)]*\)\.?$/, '');
+    }
   }
-  return 'Не удалось выполнить запрос. Попробуйте ещё раз.';
+  return 'Не удалось выполнить запрос. Попробуй ещё раз.';
 }
 
 function isSubmitShortcut(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
   return (event.metaKey || event.ctrlKey) && event.key === 'Enter';
+}
+
+function translationExplanation(direction: TranslationDirection): string {
+  return direction === 'to_salty'
+    ? 'Смысл фразы сохранился: после каждой гласной появилась вставка «с» и та же гласная.'
+    : 'Смысл фразы сохранился: вставки «с» и повтор гласной убраны, текст снова звучит обычно.';
 }
 
 export function App() {
@@ -74,13 +95,19 @@ export function App() {
   const [direction, setDirection] = useState<TranslationDirection>('to_salty');
   const [text, setText] = useState<string>('Мама мыла раму!');
   const [translated, setTranslated] = useState<string | null>(null);
+  const [translatedSource, setTranslatedSource] = useState<string | null>(null);
+  const [translatedDirection, setTranslatedDirection] =
+    useState<TranslationDirection>('to_salty');
+  const [resultVersion, setResultVersion] = useState(0);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
 
-  const [prompt, setPrompt] = useState<string>('Придумай фразу про кота');
+  const [prompt, setPrompt] = useState<string>('');
   const [aiResult, setAiResult] = useState<AiGenerateResponse | null>(null);
+  const [aiResultVersion, setAiResultVersion] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiComposerOpen, setAiComposerOpen] = useState(false);
 
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
 
@@ -116,14 +143,19 @@ export function App() {
     [],
   );
 
+  function resetTranslationResult(): void {
+    setTranslated(null);
+    setTranslatedSource(null);
+    setCopyFeedback((current) => (current?.target === 'translation' ? null : current));
+  }
+
   function chooseDirection(next: TranslationDirection): void {
     if (next === direction) {
       return;
     }
     setDirection(next);
-    setTranslated(null);
+    resetTranslationResult();
     setTranslateError(null);
-    setCopyFeedback(null);
     if (text === '' || ALL_SAMPLE_TEXTS.includes(text)) {
       setText(SAMPLES_BY_DIRECTION[next][0].text);
     }
@@ -138,9 +170,8 @@ export function App() {
 
   function clearTranslator(): void {
     setText('');
-    setTranslated(null);
+    resetTranslationResult();
     setTranslateError(null);
-    setCopyFeedback((current) => (current?.target === 'translation' ? null : current));
     translateInputRef.current?.focus();
   }
 
@@ -151,12 +182,11 @@ export function App() {
     }
   }
 
-  function clearAi(): void {
-    setPrompt('');
-    setAiResult(null);
-    setAiError(null);
-    setCopyFeedback((current) => (current?.target === 'ai' ? null : current));
-    aiPromptRef.current?.focus();
+  function toggleAiComposer(): void {
+    if (!aiComposerOpen && !prompt.trim() && text.trim()) {
+      setPrompt(text.trim());
+    }
+    setAiComposerOpen((open) => !open);
   }
 
   async function handleTranslate(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -165,8 +195,8 @@ export function App() {
       return;
     }
     if (!text.trim()) {
-      setTranslateError('Введите текст для перевода.');
-      setTranslated(null);
+      setTranslateError('Напиши фразу, которую нужно посолить.');
+      resetTranslationResult();
       translateInputRef.current?.focus();
       return;
     }
@@ -178,8 +208,11 @@ export function App() {
       const response =
         direction === 'to_salty' ? await api.translate(text) : await api.decode(text);
       setTranslated(response.translated);
+      setTranslatedSource(text);
+      setTranslatedDirection(direction);
+      setResultVersion((value) => value + 1);
     } catch (error) {
-      setTranslated(null);
+      resetTranslationResult();
       setTranslateError(errorMessage(error));
     } finally {
       setTranslating(false);
@@ -193,7 +226,7 @@ export function App() {
       return;
     }
     if (!cleanedPrompt) {
-      setAiError('Напишите, о чём придумать солёную фразу.');
+      setAiError('Напиши тему или фразу, которую стоит улучшить с AI.');
       aiPromptRef.current?.focus();
       return;
     }
@@ -204,6 +237,7 @@ export function App() {
     try {
       const response = await api.generateAi({ prompt: cleanedPrompt });
       setAiResult(response);
+      setAiResultVersion((value) => value + 1);
     } catch (error) {
       setAiResult(null);
       setAiError(errorMessage(error));
@@ -242,66 +276,121 @@ export function App() {
   const translationCopied = copyFeedback?.target === 'translation' && copyFeedback.ok;
   const aiCopied = copyFeedback?.target === 'ai' && copyFeedback.ok;
   const copyFailed = copyFeedback !== null && !copyFeedback.ok;
+  const hasTranslation = translated !== null;
+  const resultPhraseLabel =
+    translatedDirection === 'to_salty' ? 'Солёная фраза' : 'Обычная фраза';
+  const serviceStatus =
+    health.kind === 'loading'
+      ? { label: 'Подключаемся...', tone: 'loading' as const }
+      : health.kind === 'error'
+        ? { label: 'Помощник временно недоступен', tone: 'error' as const }
+        : health.data.status === 'ok'
+          ? { label: 'Всё работает', tone: 'ok' as const }
+          : { label: 'Помощник временно недоступен', tone: 'warn' as const };
+  const showDevDiagnostics =
+    import.meta.env.DEV &&
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('debug') === '1';
 
   return (
     <div className="app">
-      <div className="backdrop" aria-hidden="true">
-        <span className="bubble bubble-one" />
-        <span className="bubble bubble-two" />
-        <span className="bubble bubble-three" />
+      <div className="playground-backdrop" aria-hidden="true">
+        <span className="pixel pixel-teal" />
+        <span className="pixel pixel-yellow" />
+        <span className="pixel pixel-coral" />
+        <span className="pixel pixel-lavender" />
+        <span className="pixel pixel-sky" />
       </div>
 
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            🧂
-          </span>
-          <div>
-            <p className="eyebrow">Day32 · M4</p>
-            <h1>SaltTalk</h1>
+        <div className="topbar-main">
+          <a className="brand" href="#translator" aria-label="SaltTalk — к переводчику">
+            <span className="brand-mascot">
+              <Mascot size="sm" />
+            </span>
+            <span className="brand-copy">
+              <span className="brand-name">SaltTalk</span>
+              <span className="brand-subtitle">Word Hacking Playground</span>
+            </span>
+          </a>
+
+          <div
+            className={cx('status-pill', `status-${serviceStatus.tone}`)}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="status-dot" aria-hidden="true" />
+            {serviceStatus.label}
           </div>
         </div>
 
-        <div
-          className={cx(
-            'status-pill',
-            health.kind === 'error' && 'status-error',
-            health.kind === 'ready' && health.data.status === 'degraded' && 'status-warn',
-          )}
-          title={
-            health.kind === 'ready'
-              ? health.data.ai.notice ?? `AI-провайдер: ${health.data.ai.provider}`
-              : undefined
-          }
-        >
-          <span className="status-dot" aria-hidden="true" />
-          {health.kind === 'loading' && 'Проверяем API…'}
-          {health.kind === 'error' && 'API недоступен'}
-          {health.kind === 'ready' &&
-            `API онлайн · AI: ${health.data.ai.provider}${health.data.ai.is_mock ? ' (mock)' : ''}`}
+        <div className="topbar-console">
+          <nav className="topnav" aria-label="Разделы SaltTalk">
+            <a className="nav-chip nav-chip-teal" href="#translator">
+              <span className="nav-cmd" aria-hidden="true">
+                01
+              </span>
+              Переводчик
+            </a>
+            <a className="nav-chip nav-chip-lavender" href="#agent">
+              <span className="nav-cmd" aria-hidden="true">
+                02
+              </span>
+              AI-помощник
+            </a>
+          </nav>
+          <span className="console-decor" aria-hidden="true">
+            salt@lab:~$ <span className="console-cursor">▌</span>
+          </span>
         </div>
+
+        <section className="hero hacker-hero" aria-label="Приветствие">
+          <div className="hero-copy">
+            <p className="hero-kicker">
+              <span aria-hidden="true">👾</span> Kids Coding Lab
+            </p>
+            <h2>Привет, юный хакер! 👾</h2>
+            <p className="hero-lead">Готов взломать скучные слова?</p>
+            <p className="hero-text">
+              После каждой гласной добавляется «с» и та же гласная. Согласные, пробелы,
+              знаки, цифры и эмодзи остаются на месте.
+            </p>
+            <div className="hero-hint">
+              <code>мама → масамаса</code>
+              <span className="hero-hint-note">попробуй примеры ниже</span>
+            </div>
+          </div>
+          <div className="hero-console" aria-hidden="true">
+            <div className="console-dots">
+              <span />
+              <span />
+              <span />
+            </div>
+            <p>
+              <span className="console-prompt">salt@lab:~$</span> start hacking words
+              <span className="console-cursor">▌</span>
+            </p>
+            <p className="console-output">&gt; Солька на связи</p>
+          </div>
+        </section>
       </header>
 
       <main>
-        <section className="hero">
-          <p className="hero-kicker">Переводчик с обычного на солёный</p>
-          <h2>
-            Добавь щепотку соли
-            <br />в каждую гласную.
-          </h2>
-          <p className="hero-text">
-            После каждой гласной — буква «с» и та же гласная. Согласные, пробелы, знаки
-            препинания, цифры и эмодзи остаются на месте.
-            <code>мама → масамаса</code>
-          </p>
-        </section>
-
         <div className="grid">
-          <section className="card" aria-labelledby="translator-title">
+          <section
+            id="translator"
+            className="card card-translator"
+            aria-labelledby="translator-title"
+          >
             <div className="card-head">
-              <div>
-                <p className="card-index">01</p>
-                <h3 id="translator-title">Переводчик</h3>
+              <div className="card-title-group">
+                <span className="step-badge step-badge-teal" aria-hidden="true">
+                  01
+                </span>
+                <div>
+                  <h3 id="translator-title">Переводчик</h3>
+                  <p className="card-subtitle">Посолить текст</p>
+                </div>
               </div>
               <span className="card-badge">без AI · точно</span>
             </div>
@@ -328,7 +417,7 @@ export function App() {
             <form onSubmit={handleTranslate}>
               <div className="field-head">
                 <label className="field-label" htmlFor="translate-input">
-                  {direction === 'to_salty' ? 'Обычный текст' : 'Солёный текст'}
+                  {direction === 'to_salty' ? 'Обычная фраза' : 'Солёная фраза'}
                 </label>
                 <div className="field-tools">
                   <span className="char-count">
@@ -351,7 +440,7 @@ export function App() {
                 value={text}
                 onChange={(event) => handleTextChange(event.target.value)}
                 onKeyDown={handleTranslateKeyDown}
-                rows={6}
+                rows={5}
                 maxLength={MAX_TEXT_LENGTH}
                 placeholder={
                   direction === 'to_salty'
@@ -370,11 +459,8 @@ export function App() {
                     className="chip"
                     onClick={() => {
                       setText(sample.text);
-                      setTranslated(null);
+                      resetTranslationResult();
                       setTranslateError(null);
-                      setCopyFeedback((current) =>
-                        current?.target === 'translation' ? null : current,
-                      );
                     }}
                   >
                     {sample.label}
@@ -386,7 +472,7 @@ export function App() {
                 <span className="primary-button-label">
                   {translating && <span className="spinner" aria-hidden="true" />}
                   {translating
-                    ? 'Переводим…'
+                    ? 'Солим…'
                     : direction === 'to_salty'
                       ? 'Посолить текст'
                       : 'Вернуть обычный вид'}
@@ -396,7 +482,7 @@ export function App() {
                 </span>
               </button>
               <p className="shortcut-hint">
-                <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> — перевести
+                <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> — посолить
               </p>
             </form>
 
@@ -406,16 +492,29 @@ export function App() {
               </p>
             )}
 
-            <div className="result-panel" aria-live="polite">
+            <div
+              className={cx('result-panel', hasTranslation && 'has-result')}
+              aria-live="polite"
+            >
               <div className="result-head">
-                <span>Результат</span>
+                <span className="result-title">Карточка результата</span>
                 <div className="result-actions">
-                  <span className="result-tag">
-                    {direction === 'to_salty' ? 'обычный → солёный' : 'солёный → обычный'}
-                  </span>
                   <button
                     type="button"
-                    className={cx('copy-button', translationCopied && 'copied')}
+                    className={cx('ai-toggle-button', aiComposerOpen && 'is-open')}
+                    aria-expanded={aiComposerOpen}
+                    aria-controls="ai-composer"
+                    onClick={toggleAiComposer}
+                  >
+                    ✨ Улучшить с AI
+                  </button>
+                  <button
+                    type="button"
+                    className={cx(
+                      'copy-button',
+                      translationCopied && 'copied',
+                      translationCopied && 'copy-pop',
+                    )}
                     onClick={() => {
                       if (translated !== null) {
                         void handleCopy('translation', translated);
@@ -427,148 +526,129 @@ export function App() {
                   </button>
                 </div>
               </div>
-              <p className={cx('result-value', translated === null && 'placeholder')}>
-                {translated ?? 'Здесь появится перевод…'}
-              </p>
+
+              {!hasTranslation ? (
+                <div key={`empty-${direction}`} className="result-empty">
+                  <span className="result-empty-icon" aria-hidden="true">
+                    {translating ? '⚡' : '🧂'}
+                  </span>
+                  {translating ? (
+                    <p>
+                      Солька шифрует буквы<span className="salting-dots">...</span>
+                    </p>
+                  ) : (
+                    <p>
+                      Пока пусто. Напиши фразу в поле выше и нажми «Посолить текст» — здесь
+                      появится солёная версия, оригинал и объяснение.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div key={`result-${resultVersion}`} className="result-content">
+                  <div className="result-main">
+                    <span className="result-label">{resultPhraseLabel}</span>
+                    <p className="result-value">{translated}</p>
+                  </div>
+                  <div className="result-details">
+                    <div className="detail-block">
+                      <span className="detail-label">Оригинал</span>
+                      <p>{translatedSource}</p>
+                    </div>
+                    <div className="detail-block detail-block-explained">
+                      <span className="detail-label">Объяснение смысла</span>
+                      <p>{translationExplanation(translatedDirection)}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {aiComposerOpen && (
+                <form id="ai-composer" className="ai-inline-form" onSubmit={handleGenerateAi}>
+                  <div className="ai-inline-head">
+                    <div>
+                      <span className="ai-inline-title">Улучшить с AI</span>
+                      <p className="ai-inline-hint">
+                        AI-напарник предложит новый вариант фразы и объяснит смысл.
+                      </p>
+                    </div>
+                    <span className="char-count">
+                      {prompt.length} / {MAX_PROMPT_LENGTH.toLocaleString('ru-RU')}
+                    </span>
+                  </div>
+                  <div className="ai-inline-row">
+                    <label className="sr-only" htmlFor="ai-prompt">
+                      Тема или фраза для улучшения с AI
+                    </label>
+                    <textarea
+                      ref={aiPromptRef}
+                      id="ai-prompt"
+                      className="textarea textarea-compact"
+                      value={prompt}
+                      onChange={(event) => handlePromptChange(event.target.value)}
+                      onKeyDown={handleAiKeyDown}
+                      rows={2}
+                      maxLength={MAX_PROMPT_LENGTH}
+                      placeholder="Например: фраза про кота и море"
+                      autoFocus
+                    />
+                    <button type="submit" className="ai-inline-submit" disabled={aiLoading}>
+                      {aiLoading && <span className="spinner spinner-dark" aria-hidden="true" />}
+                      {aiLoading ? 'Улучшаем…' : 'Улучшить с AI'}
+                    </button>
+                  </div>
+                  {aiError && (
+                    <p className="error-box" role="alert">
+                      {aiError}
+                    </p>
+                  )}
+                </form>
+              )}
+
+              {aiResult && (
+                <div
+                  key={`ai-result-${aiResultVersion}`}
+                  className="ai-generated"
+                  aria-live="polite"
+                >
+                  <div className="ai-generated-head">
+                    <div>
+                      <span className="ai-generated-kicker">AI-вариант</span>
+                      <span className="ai-variant-chip">от напарника</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={cx(
+                        'copy-button',
+                        'copy-button-ai',
+                        aiCopied && 'copied',
+                        aiCopied && 'copy-pop',
+                      )}
+                      onClick={() => {
+                        void handleCopy('ai', aiResult.salty_phrase);
+                      }}
+                    >
+                      {aiCopied ? '✓ Скопировано' : 'Копировать фразу'}
+                    </button>
+                  </div>
+
+                  <div className="result-main result-main-ai">
+                    <span className="result-label">На солёном языке</span>
+                    <p className="result-value">{aiResult.salty_phrase}</p>
+                  </div>
+
+                  <div className="result-details">
+                    <div className="detail-block">
+                      <span className="detail-label">Оригинал</span>
+                      <p>{aiResult.plain_phrase}</p>
+                    </div>
+                    <div className="detail-block detail-block-explained">
+                      <span className="detail-label">Объяснение смысла</span>
+                      <p>{aiResult.explanation}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
-          </section>
-
-          <section className="card ai-card" aria-labelledby="ai-title">
-            <div className="card-head">
-              <div>
-                <p className="card-index">02</p>
-                <h3 id="ai-title">AI-помощник</h3>
-              </div>
-              <span className="card-badge card-badge-ai">через backend</span>
-            </div>
-
-            <p className="card-note">
-              Придумает забавную фразу по теме, объяснит смысл и покажет перевод на солёный
-              язык. В AI уходит только текст этого запроса — через backend SaltTalk.
-            </p>
-
-            <form onSubmit={handleGenerateAi}>
-              <div className="field-head">
-                <label className="field-label" htmlFor="ai-prompt">
-                  О чём придумать фразу?
-                </label>
-                <div className="field-tools">
-                  <span className="char-count">
-                    {prompt.length} / {MAX_PROMPT_LENGTH.toLocaleString('ru-RU')}
-                  </span>
-                  <button
-                    type="button"
-                    className="clear-button"
-                    onClick={clearAi}
-                    disabled={!prompt && aiResult === null && !aiError}
-                  >
-                    Очистить
-                  </button>
-                </div>
-              </div>
-              <textarea
-                ref={aiPromptRef}
-                id="ai-prompt"
-                className="textarea textarea-ai"
-                value={prompt}
-                onChange={(event) => handlePromptChange(event.target.value)}
-                onKeyDown={handleAiKeyDown}
-                rows={3}
-                maxLength={MAX_PROMPT_LENGTH}
-                placeholder="Например: придумай фразу про кота и море"
-              />
-
-              <div className="samples">
-                <span className="samples-label">Идеи:</span>
-                {AI_SAMPLES.map((sample) => (
-                  <button
-                    key={sample}
-                    type="button"
-                    className="chip chip-ai"
-                    onClick={() => {
-                      setPrompt(sample);
-                      setAiError(null);
-                    }}
-                  >
-                    {sample}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="submit"
-                className="primary-button primary-button-ai"
-                disabled={aiLoading}
-              >
-                <span className="primary-button-label">
-                  {aiLoading && <span className="spinner spinner-dark" aria-hidden="true" />}
-                  {aiLoading ? 'Придумываем…' : 'Позвать AI-помощника'}
-                </span>
-                <span className="primary-button-icon" aria-hidden="true">
-                  {aiLoading ? '' : '✨'}
-                </span>
-              </button>
-            </form>
-
-            {aiError && (
-              <p className="error-box" role="alert">
-                {aiError}
-              </p>
-            )}
-
-            {aiResult && (
-              <div className="ai-result" aria-live="polite">
-                <div className="ai-result-top">
-                  <span
-                    className={cx(
-                      'provider-badge',
-                      aiResult.is_mock ? 'provider-mock' : 'provider-real',
-                    )}
-                  >
-                    {aiResult.is_mock
-                      ? 'MOCK · без вызова AI-модели'
-                      : `AI · ${aiResult.provider} / ${aiResult.model}`}
-                  </span>
-                  <button
-                    type="button"
-                    className={cx('copy-button', 'copy-button-ai', aiCopied && 'copied')}
-                    onClick={() => {
-                      void handleCopy('ai', aiResult.salty_phrase);
-                    }}
-                  >
-                    {aiCopied ? '✓ Скопировано' : 'Копировать фразу'}
-                  </button>
-                </div>
-
-                <div className="provider-meta" aria-label="Параметры ответа AI">
-                  <span>
-                    provider: <strong>{aiResult.provider}</strong>
-                  </span>
-                  <span>
-                    is_mock: <strong>{aiResult.is_mock ? 'true' : 'false'}</strong>
-                  </span>
-                  <span>
-                    model: <strong>{aiResult.model}</strong>
-                  </span>
-                </div>
-
-                <div>
-                  <span className="ai-phrase-label">На солёном языке</span>
-                  <p className="ai-phrase">{aiResult.salty_phrase}</p>
-                </div>
-
-                <div className="ai-detail">
-                  <span className="ai-detail-label">Обычная фраза</span>
-                  <p>{aiResult.plain_phrase}</p>
-                </div>
-                <div className="ai-detail">
-                  <span className="ai-detail-label">Смысл</span>
-                  <p>{aiResult.explanation}</p>
-                </div>
-
-                {aiResult.notice && <p className="mock-notice">{aiResult.notice}</p>}
-              </div>
-            )}
           </section>
 
           <AgentPanel />
@@ -576,15 +656,22 @@ export function App() {
 
         {copyFailed && (
           <p className="copy-error" role="alert">
-            Не удалось скопировать текст. Выделите его и скопируйте вручную.
+            Не удалось скопировать текст. Выдели его и скопируй вручную.
           </p>
         )}
       </main>
 
       <footer className="footer">
-        <span>SaltTalk · Day32 · M4</span>
-        <span>Детерминированный перевод работает без AI · ключи моделей — только на backend</span>
+        <span className="footer-brand">🧂 SaltTalk · Word Hacking Playground</span>
+        <span>Солька на связи · экспериментируй со словами</span>
       </footer>
+
+      {showDevDiagnostics && (
+        <details className="dev-diagnostics">
+          <summary>dev diagnostics</summary>
+          <pre>{JSON.stringify({ health, ai: health.kind === 'ready' ? health.data.ai : null }, null, 2)}</pre>
+        </details>
+      )}
     </div>
   );
 }

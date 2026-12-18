@@ -236,6 +236,7 @@ def test_tool_result_is_passed_back_to_model() -> None:
         "get_translation_history",
         "count_translations",
         "save_translation",
+        "monitoring_observer",
     ]
     assert tools[0].parameters["additionalProperties"] is False
     assert tools[0].parameters["required"] == ["text"]

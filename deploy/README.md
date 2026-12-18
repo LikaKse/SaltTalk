@@ -66,9 +66,22 @@ TLS в этом варианте можно добавить отдельным 
 конфигурацию `deploy/nginx/default.conf` сертификатами (certbot и т.п.). В M3.1 TLS не
 настраивался.
 
+## Мониторинг на VPS (заготовка, не разворачивалось)
+
+В `docker-compose.yml` добавлены `prometheus` и `grafana` с named volumes
+`prometheus-data` и `grafana-data`; dashboard загружается автоматически из
+`monitoring/grafana/dashboards/`. По умолчанию оба интерфейса слушают только
+`127.0.0.1` (`MONITORING_BIND=127.0.0.1`, порты `PROMETHEUS_PORT=9090`,
+`GRAFANA_PORT=3000`), поэтому наружу через Nginx они не публикуются. Для доступа к Grafana
+на VPS используйте отдельный защищённый reverse proxy/VPN/SSH-туннель; Prometheus наружу
+не публикуйте. При необходимости задайте `GRAFANA_ADMIN_PASSWORD` и
+`MONITORING_API_TOKEN` в `.env` на сервере (в репозиторий секреты не добавлять).
+Переменные мониторинга/алертов/Telegram перечислены в `deploy/vps.env.example`.
+
 ## Полезные заметки
 
-- Секреты (`OPENAI_API_KEY`) храните только в `.env` на сервере; файл в `.gitignore`.
+- Секреты (`OPENAI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MONITORING_API_TOKEN`,
+  `GRAFANA_ADMIN_PASSWORD`) храните только в `.env` на сервере; файл в `.gitignore`.
   В web/mobile клиенты ключи не передаются.
 - `VITE_API_URL` оставляйте пустым для same-origin через Nginx; web будет обращаться к API
   по origin, с которого открыт сайт. `VITE_API_URL` — build-time аргумент, после изменения

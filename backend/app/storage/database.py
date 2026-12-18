@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 INITIALIZATION_TIMEOUT_SECONDS = 10.0
 _INITIALIZATION_RETRY_DELAY_SECONDS = 0.01
 
@@ -62,8 +62,138 @@ MIGRATION_1: tuple[str, ...] = (
     """,
 )
 
+MIGRATION_2: tuple[str, ...] = (
+    """
+    CREATE TABLE telemetry_requests (
+        id TEXT PRIMARY KEY,
+        created_at REAL NOT NULL,
+        operation TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        is_mock INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        http_status INTEGER,
+        error_stage TEXT,
+        error_type TEXT,
+        duration_seconds REAL NOT NULL,
+        model_duration_seconds REAL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        total_tokens INTEGER,
+        usage_source TEXT NOT NULL,
+        estimated_cost REAL,
+        currency TEXT,
+        pricing_source TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        retry_outcome TEXT,
+        tool_call_count INTEGER NOT NULL DEFAULT 0,
+        test_event INTEGER NOT NULL DEFAULT 0,
+        synthetic_label TEXT
+    )
+    """,
+    """
+    CREATE INDEX idx_telemetry_requests_created
+        ON telemetry_requests (created_at, test_event)
+    """,
+    """
+    CREATE TABLE telemetry_model_calls (
+        id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        operation TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        is_mock INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
+        duration_seconds REAL NOT NULL,
+        status TEXT NOT NULL,
+        error_type TEXT,
+        error_stage TEXT,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        total_tokens INTEGER,
+        usage_source TEXT NOT NULL,
+        estimated_cost REAL,
+        currency TEXT,
+        pricing_source TEXT NOT NULL,
+        test_event INTEGER NOT NULL DEFAULT 0,
+        synthetic_label TEXT
+    )
+    """,
+    """
+    CREATE INDEX idx_telemetry_model_calls_request
+        ON telemetry_model_calls (request_id)
+    """,
+    """
+    CREATE INDEX idx_telemetry_model_calls_created
+        ON telemetry_model_calls (created_at, test_event)
+    """,
+    """
+    CREATE TABLE telemetry_tool_calls (
+        id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        tool TEXT NOT NULL,
+        status TEXT NOT NULL,
+        duration_seconds REAL NOT NULL,
+        error_code TEXT,
+        error_stage TEXT,
+        test_event INTEGER NOT NULL DEFAULT 0,
+        synthetic_label TEXT
+    )
+    """,
+    """
+    CREATE INDEX idx_telemetry_tool_calls_created
+        ON telemetry_tool_calls (created_at, test_event)
+    """,
+    """
+    CREATE INDEX idx_telemetry_tool_calls_request
+        ON telemetry_tool_calls (request_id)
+    """,
+    """
+    CREATE TABLE telemetry_alerts (
+        id TEXT PRIMARY KEY,
+        alert_type TEXT NOT NULL,
+        triggered_at REAL NOT NULL,
+        window_start REAL NOT NULL,
+        window_end REAL NOT NULL,
+        actual_value REAL,
+        threshold REAL,
+        currency TEXT,
+        message TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        delivery_status TEXT NOT NULL,
+        delivery_error TEXT,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        test_event INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE INDEX idx_telemetry_alerts_triggered
+        ON telemetry_alerts (triggered_at)
+    """,
+    """
+    CREATE TABLE telemetry_reports (
+        id TEXT PRIMARY KEY,
+        report_type TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        period_start REAL NOT NULL,
+        period_end REAL NOT NULL,
+        payload_json TEXT NOT NULL,
+        delivery_status TEXT NOT NULL,
+        delivery_error TEXT,
+        test_event INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE INDEX idx_telemetry_reports_created
+        ON telemetry_reports (created_at)
+    """,
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_1,
+    2: MIGRATION_2,
 }
 
 

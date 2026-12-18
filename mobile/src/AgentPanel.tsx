@@ -1,26 +1,63 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
+  useWindowDimensions,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ScrollViewInstance,
+  type TextInputKeyPressEvent,
 } from 'react-native';
 
 import type { AgentChatResponse, AgentToolTrace } from '@salttalk/contracts';
 import {
   agentStatusLabel,
-  agentToolLabel,
   agentToolStatusLabel,
   formatPendingExpiry,
-  summarizePendingArguments,
   summarizeToolResult,
 } from '@salttalk/api-client';
 
 import { agentSession } from './agent-session';
+import { Mascot } from './Mascot';
+import { colors, radii } from './theme';
 
 const MAX_AGENT_MESSAGE_LENGTH = 1_000;
+const NEAR_BOTTOM_THRESHOLD_PX = 72;
+
+const TOOL_ACTION_LABELS: Readonly<Record<string, string>> = {
+  translate_text: 'Перевести',
+  decode_text: 'Расшифровать',
+  search_knowledge: 'Найти объяснение',
+  save_translation: 'Сохранить результат',
+  get_translation_history: 'История переводов',
+  count_translations: 'Посчитать переводы',
+  monitoring_observer: 'Проверить состояние',
+};
+
+function toolActionLabel(tool: string): string {
+  return TOOL_ACTION_LABELS[tool] ?? 'Действие напарника';
+}
+
+function friendlyAgentError(error: { message: string; status: number | null }): string {
+  if (error.status === 503) {
+    return 'Помощник временно недоступен. Попробуй чуть позже.';
+  }
+  if (error.status === 502) {
+    return 'Напарник не смог ответить. Попробуй ещё раз.';
+  }
+  if (error.status === null) {
+    return 'Не удалось связаться с напарником. Проверь соединение и попробуй ещё раз.';
+  }
+  return error.message
+    .replace(/^SaltTalk API:\s*/, '')
+    .replace(/\s*\(HTTP \d+[^)]*\)\.?$/, '');
+}
 
 const AGENT_SAMPLES = [
   'Какие правила солёного языка?',
@@ -41,8 +78,8 @@ function ToolCallRow({ trace }: { trace: AgentToolTrace }) {
   return (
     <View style={[styles.toolItem, trace.status === 'error' && styles.toolItemError]}>
       <View style={styles.toolHead}>
-        <Text style={styles.toolCode}>{trace.tool}</Text>
-        <Text style={styles.toolLabel}>{agentToolLabel(trace.tool)}</Text>
+        <Text style={styles.toolIcon}>▸</Text>
+        <Text style={styles.toolAction}>{toolActionLabel(trace.tool)}</Text>
         <View style={[styles.toolStatus, statusStyle]}>
           <Text style={styles.toolStatusText}>{agentToolStatusLabel(trace.status)}</Text>
         </View>
@@ -52,9 +89,6 @@ function ToolCallRow({ trace }: { trace: AgentToolTrace }) {
           {summary}
         </Text>
       ) : null}
-      <Text selectable style={styles.toolArgs}>
-        {JSON.stringify(trace.arguments)}
-      </Text>
     </View>
   );
 }
@@ -63,23 +97,6 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
   return (
     <View style={styles.response}>
       <View style={styles.responseHead}>
-        <View
-          style={[
-            styles.providerBadge,
-            response.is_mock ? styles.providerMock : styles.providerReal,
-          ]}
-        >
-          <Text
-            style={[
-              styles.providerText,
-              response.is_mock ? styles.providerMockText : styles.providerRealText,
-            ]}
-          >
-            {response.is_mock
-              ? 'MOCK · без вызова AI-модели'
-              : `AI · ${response.provider} / ${response.model}`}
-          </Text>
-        </View>
         <View
           style={[
             styles.statusBadge,
@@ -100,7 +117,7 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
 
       {response.tool_calls.length > 0 ? (
         <View style={styles.section}>
-          <Text style={styles.sectionLabel}>ВЫЗОВЫ ИНСТРУМЕНТОВ</Text>
+          <Text style={styles.sectionLabel}>ДЕЙСТВИЯ НАПАРНИКА</Text>
           {response.tool_calls.map((trace, index) => (
             <ToolCallRow key={`${trace.id}-${trace.tool}-${index}`} trace={trace} />
           ))}
@@ -109,11 +126,11 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
 
       {response.sources.length > 0 ? (
         <View style={styles.section}>
-          <Text style={styles.sectionLabel}>ИСТОЧНИКИ RAG</Text>
+          <Text style={styles.sectionLabel}>НАЙДЕНО В БАЗЕ ЗНАНИЙ</Text>
           {response.sources.map((source) => (
             <View key={source.id} style={styles.source}>
               <View style={styles.sourceHead}>
-                <Text style={styles.sourceCode}>[{source.id}]</Text>
+                <Text style={styles.sourceMark}>✦</Text>
                 <Text style={styles.sourceTitle}>{source.title}</Text>
               </View>
               <Text selectable style={styles.sourceText}>
@@ -123,8 +140,6 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
           ))}
         </View>
       ) : null}
-
-      {response.notice ? <Text style={styles.notice}>{response.notice}</Text> : null}
     </View>
   );
 }
@@ -136,6 +151,16 @@ export function AgentPanel() {
     agentSession.getState,
   );
   const [message, setMessage] = useState('');
+  const { height: windowHeight } = useWindowDimensions();
+  const transcriptRef = useRef<ScrollViewInstance>(null);
+  const isNearBottomRef = useRef(true);
+  const initialScrollDoneRef = useRef(false);
+  const previousMessageCountRef = useRef(0);
+  const forceScrollToBottomRef = useRef(false);
+  const sendInFlightRef = useRef(false);
+  const scrollAfterLayoutRef = useRef(false);
+  const scrollFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatHeight = Math.min(800, Math.max(500, windowHeight - 24));
 
   useEffect(() => {
     void agentSession.hydrate();
@@ -148,12 +173,85 @@ export function AgentPanel() {
     return () => clearInterval(timer);
   }, []);
 
-  const latestResponse = [...state.messages]
-    .reverse()
-    .find((item) => item.kind === 'assistant')?.response;
+  useEffect(
+    () => () => {
+      if (scrollFallbackTimerRef.current !== null) {
+        clearTimeout(scrollFallbackTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  function scheduleScrollToEnd(): void {
+    scrollAfterLayoutRef.current = true;
+    transcriptRef.current?.scrollToEnd({ animated: false });
+    if (scrollFallbackTimerRef.current !== null) {
+      clearTimeout(scrollFallbackTimerRef.current);
+    }
+    scrollFallbackTimerRef.current = setTimeout(() => {
+      scrollFallbackTimerRef.current = null;
+      if (scrollAfterLayoutRef.current) {
+        transcriptRef.current?.scrollToEnd({ animated: false });
+        scrollAfterLayoutRef.current = false;
+        isNearBottomRef.current = true;
+      }
+    }, 80);
+  }
+
+  useEffect(() => {
+    if (!state.hydrated) {
+      return;
+    }
+    const messageCount = state.messages.length;
+    if (!initialScrollDoneRef.current) {
+      initialScrollDoneRef.current = true;
+      previousMessageCountRef.current = messageCount;
+      isNearBottomRef.current = true;
+      scheduleScrollToEnd();
+      return;
+    }
+    if (messageCount === 0) {
+      previousMessageCountRef.current = 0;
+      scrollAfterLayoutRef.current = false;
+      if (scrollFallbackTimerRef.current !== null) {
+        clearTimeout(scrollFallbackTimerRef.current);
+        scrollFallbackTimerRef.current = null;
+      }
+      isNearBottomRef.current = true;
+      transcriptRef.current?.scrollTo({ y: 0, animated: false });
+      return;
+    }
+    const grew = messageCount > previousMessageCountRef.current;
+    previousMessageCountRef.current = messageCount;
+    if (!grew) {
+      return;
+    }
+    const lastMessage = state.messages[messageCount - 1];
+    if (forceScrollToBottomRef.current) {
+      forceScrollToBottomRef.current = false;
+      isNearBottomRef.current = true;
+      scheduleScrollToEnd();
+      return;
+    }
+    if (lastMessage?.kind === 'user' || isNearBottomRef.current) {
+      scheduleScrollToEnd();
+    }
+  }, [state.hydrated, state.messages]);
+
   const pending = state.pendingConfirmation;
   const actionsBlocked =
     !state.hydrated || state.sending || state.confirming || pending !== null;
+  const companionStatus = !state.hydrated
+    ? 'Подключаемся...'
+    : state.sending
+      ? 'Напарник думает...'
+      : state.confirming
+        ? 'Сохраняем...'
+        : pending
+          ? state.pendingExpired
+            ? 'Подтверждение истекло'
+            : 'Ждём твоего решения'
+          : 'Напарник на связи';
   const resetDisabled =
     !state.hydrated ||
     state.sending ||
@@ -163,15 +261,21 @@ export function AgentPanel() {
       state.pendingConfirmation === null);
 
   async function handleSend(): Promise<void> {
-    if (actionsBlocked) {
+    if (actionsBlocked || sendInFlightRef.current) {
       return;
     }
     const cleaned = message.trim();
     if (!cleaned) {
       return;
     }
+    sendInFlightRef.current = true;
+    forceScrollToBottomRef.current = true;
     setMessage('');
-    await agentSession.sendMessage(cleaned);
+    try {
+      await agentSession.sendMessage(cleaned);
+    } finally {
+      sendInFlightRef.current = false;
+    }
   }
 
   async function handleConfirm(approved: boolean): Promise<void> {
@@ -179,21 +283,87 @@ export function AgentPanel() {
   }
 
   async function handleNewConversation(): Promise<void> {
+    sendInFlightRef.current = false;
+    forceScrollToBottomRef.current = false;
+    isNearBottomRef.current = true;
     setMessage('');
     await agentSession.startNewConversation();
   }
 
+  function handleTranscriptScroll(
+    event: NativeSyntheticEvent<NativeScrollEvent>,
+  ): void {
+    const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
+    const distanceToBottom =
+      contentSize.height - contentOffset.y - layoutMeasurement.height;
+    isNearBottomRef.current = distanceToBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+  }
+
+  function handleTranscriptContentSizeChange(): void {
+    if (!scrollAfterLayoutRef.current) {
+      return;
+    }
+    scrollAfterLayoutRef.current = false;
+    transcriptRef.current?.scrollToEnd({ animated: false });
+    isNearBottomRef.current = true;
+  }
+
+  function handleMessageKeyPress(event: TextInputKeyPressEvent): void {
+    if (Platform.OS !== 'web') {
+      return;
+    }
+    const native = event as unknown as {
+      key?: string;
+      keyCode?: number;
+      shiftKey?: boolean;
+      altKey?: boolean;
+      isComposing?: boolean;
+      nativeEvent?: {
+        key?: string;
+        keyCode?: number;
+        shiftKey?: boolean;
+        altKey?: boolean;
+        isComposing?: boolean;
+      };
+      preventDefault?: () => void;
+    };
+    const key = native.nativeEvent?.key ?? native.key;
+    if (key !== 'Enter') {
+      return;
+    }
+    const shiftKey = native.shiftKey ?? native.nativeEvent?.shiftKey ?? false;
+    const altKey = native.altKey ?? native.nativeEvent?.altKey ?? false;
+    const isComposing = Boolean(
+      native.nativeEvent?.isComposing === true ||
+        native.isComposing === true ||
+        native.keyCode === 229 ||
+        native.nativeEvent?.keyCode === 229,
+    );
+    if (isComposing || shiftKey || altKey) {
+      return;
+    }
+    if (typeof native.preventDefault === 'function') {
+      native.preventDefault();
+    }
+    void handleSend();
+  }
+
   return (
-    <View style={styles.card}>
+    <View style={[styles.card, { height: chatHeight }]}>
       <View style={styles.cardAccent} />
       <View style={styles.cardHeader}>
-        <View>
-          <Text style={styles.cardIndex}>03</Text>
-          <Text style={styles.cardTitle}>AI-агент</Text>
+        <View style={styles.cardTitleGroup}>
+          <View style={styles.stepBadge}>
+            <Text style={styles.stepBadgeText}>02</Text>
+          </View>
+          <View style={styles.cardTitleCopy}>
+            <Text style={styles.cardTitle}>Мой AI-напарник</Text>
+            <Text style={styles.cardSubtitle}>Чат · подсказки · сохранение</Text>
+          </View>
         </View>
         <View style={styles.headerActions}>
           <View style={styles.badge}>
-            <Text style={styles.badgeText}>ИНСТРУМЕНТЫ · RAG</Text>
+            <Text style={styles.badgeText}>ПЕРЕВЕСТИ · НАЙТИ · СОХРАНИТЬ</Text>
           </View>
           <Pressable
             accessibilityRole="button"
@@ -214,70 +384,74 @@ export function AgentPanel() {
       </View>
 
       <Text style={styles.cardNote}>
-        Агент переводит текст, ищет ответ в базе знаний SaltTalk и может сохранить перевод.
-        Сохранение выполняется только после отдельного подтверждения. Ключи AI-провайдера
-        остаются на backend.
+        Переводит фразы, ищет ответы в базе знаний SaltTalk, показывает историю и сохраняет
+        результаты только после отдельного подтверждения.
       </Text>
 
       <View style={styles.sessionBar}>
-        <Text style={styles.sessionText}>
-          {!state.hydrated && 'Загружаем состояние агента…'}
-          {state.hydrated && latestResponse?.is_mock && 'MOCK · без вызова AI-модели'}
-          {state.hydrated &&
-            latestResponse &&
-            !latestResponse.is_mock &&
-            `AI · ${latestResponse.provider} / ${latestResponse.model}`}
-          {state.hydrated && !latestResponse && 'Готов к запросу'}
-        </Text>
-        <Text style={styles.conversationText}>
-          {state.conversationId ? `Диалог: ${state.conversationId}` : 'Новый диалог'}
-        </Text>
+        <View style={styles.sessionStatus}>
+          <View style={styles.sessionDot} />
+          <Text style={styles.sessionText}>{companionStatus}</Text>
+        </View>
       </View>
 
-      <View style={styles.transcript}>
+      <ScrollView
+        ref={transcriptRef}
+        style={styles.transcriptScroll}
+        contentContainerStyle={styles.transcript}
+        onScroll={handleTranscriptScroll}
+        onContentSizeChange={handleTranscriptContentSizeChange}
+        scrollEventThrottle={16}
+        nestedScrollEnabled
+        keyboardShouldPersistTaps="handled"
+        accessibilityLabel="История сообщений напарника"
+      >
         {state.messages.length === 0 ? (
-          <Text style={styles.emptyText}>
-            Напишите запрос агенту: попросите перевести фразу, найти правило или сохранить
-            перевод.
-          </Text>
+          <View style={styles.empty}>
+            <View style={styles.emptyMascot}>
+              <Mascot size={34} />
+            </View>
+            <View style={styles.emptyCopy}>
+              <Text style={styles.emptyTitle}>Йо! Я твой цифровой напарник.</Text>
+              <Text style={styles.emptyText}>
+                Давай разберёмся со словами! Попроси перевести фразу, найти объяснение,
+                показать историю или сохранить результат — сохранение подтвердим отдельной
+                кнопкой.
+              </Text>
+            </View>
+          </View>
         ) : null}
         {state.messages.map((entry) =>
           entry.kind === 'user' ? (
             <View key={entry.id} style={[styles.message, styles.userMessage]}>
-              <Text style={styles.messageLabel}>ВЫ</Text>
+              <Text style={[styles.messageLabel, styles.userMessageLabel]}>ТЫ</Text>
               <Text selectable style={styles.messageText}>
                 {entry.text}
               </Text>
             </View>
           ) : (
-            <View key={entry.id} style={styles.message}>
-              <Text style={styles.messageLabel}>АГЕНТ</Text>
+            <View key={entry.id} style={[styles.message, styles.assistantMessage]}>
+              <Text style={styles.messageLabel}>НАПАРНИК</Text>
               <AssistantResponseView response={entry.response} />
             </View>
           ),
         )}
-      </View>
+      </ScrollView>
 
-      {state.error ? (
-        <Text style={styles.errorBox}>
-          {state.error.message}
-          {state.error.status !== null ? ` (HTTP ${state.error.status})` : ''}
-        </Text>
-      ) : null}
+      <View style={styles.composer}>
+        {state.error ? (
+          <Text style={styles.errorBox}>{friendlyAgentError(state.error)}</Text>
+        ) : null}
 
-      {pending ? (
-        <View
-          style={[styles.confirmation, state.pendingExpired && styles.confirmationExpired]}
-        >
+        {pending ? (
+          <View
+            style={[styles.confirmation, state.pendingExpired && styles.confirmationExpired]}
+          >
           <View style={styles.confirmationHead}>
-            <Text style={styles.confirmationLabel}>ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ</Text>
-            <Text style={styles.toolCode}>{pending.tool}</Text>
+            <Text style={styles.confirmationLabel}>ПОДТВЕРДИ ДЕЙСТВИЕ</Text>
           </View>
           <Text selectable style={styles.confirmationSummary}>
             {pending.summary}
-          </Text>
-          <Text selectable style={styles.confirmationArgs}>
-            {summarizePendingArguments(pending)}
           </Text>
           <Text style={styles.confirmationMeta}>
             Действует до: {formatPendingExpiry(pending.expires_at)}
@@ -285,7 +459,7 @@ export function AgentPanel() {
           {state.pendingExpired ? (
             <Text style={styles.confirmationExpiredNote}>
               Срок действия подтверждения истёк. Подтвердить или отклонить это действие уже
-              нельзя — начните новый диалог.
+              нельзя — начни новый диалог.
             </Text>
           ) : (
             <Text style={styles.confirmationNote}>
@@ -359,7 +533,7 @@ export function AgentPanel() {
               ]}
             >
               {state.confirming && state.confirmingDecision === 'reject' ? (
-                <ActivityIndicator size="small" color="#93301b" />
+                <ActivityIndicator size="small" color={colors.danger} />
               ) : null}
               <Text style={styles.confirmRejectText}>
                 {state.confirming && state.confirmingDecision === 'reject'
@@ -369,102 +543,116 @@ export function AgentPanel() {
             </Pressable>
           </View>
         </View>
-      ) : null}
+        ) : null}
 
-      <View style={styles.fieldHead}>
-        <Text style={styles.fieldLabel}>СООБЩЕНИЕ АГЕНТУ</Text>
-        <Text style={styles.charCount}>
-          {message.length} / {MAX_AGENT_MESSAGE_LENGTH.toLocaleString('ru-RU')}
-        </Text>
-      </View>
-      <TextInput
-        style={[styles.textarea, actionsBlocked && styles.disabled]}
-        value={message}
-        onChangeText={(value) => {
-          setMessage(value);
-          if (state.error) {
-            agentSession.clearError();
-          }
-        }}
-        multiline
-        maxLength={MAX_AGENT_MESSAGE_LENGTH}
-        placeholder="Например: Какие правила солёного языка?"
-        placeholderTextColor="#8fa0a3"
-        autoCapitalize="none"
-        autoCorrect={false}
-        textAlignVertical="top"
-        editable={!actionsBlocked}
-      />
-
-      <View style={styles.samples}>
-        {AGENT_SAMPLES.map((sample) => (
-          <Pressable
-            key={sample}
-            accessibilityRole="button"
-            accessibilityState={{ disabled: actionsBlocked }}
-            disabled={actionsBlocked}
-            onPress={() => setMessage(sample)}
-            style={({ pressed }) => [
-              styles.chip,
-              actionsBlocked && styles.disabled,
-              pressed && !actionsBlocked && styles.chipPressed,
-            ]}
-          >
-            <Text style={styles.chipText}>{sample}</Text>
-          </Pressable>
-        ))}
-      </View>
-
-      {pending ? (
-        <Text style={styles.blockedHint}>
-          {state.pendingExpired
-            ? 'Срок подтверждения истёк — начните новый диалог, чтобы продолжить.'
-            : 'Сначала подтвердите или отклоните действие.'}
-        </Text>
-      ) : null}
-
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Отправить сообщение агенту"
-        accessibilityState={{
-          disabled: actionsBlocked || !message.trim(),
-          busy: state.sending,
-        }}
-        disabled={actionsBlocked || !message.trim()}
-        onPress={() => {
-          void handleSend();
-        }}
-        style={({ pressed }) => [
-          styles.sendButton,
-          (actionsBlocked || !message.trim()) && styles.disabled,
-          pressed && !actionsBlocked && styles.pressed,
-        ]}
-      >
-        <View style={styles.sendLabelRow}>
-          {state.sending ? <ActivityIndicator size="small" color="#ffffff" /> : null}
-          <Text style={styles.sendButtonText}>
-            {state.sending ? 'Агент думает…' : 'Отправить агенту'}
+        <View style={styles.fieldHead}>
+          <Text style={styles.fieldLabel}>СООБЩЕНИЕ АГЕНТУ</Text>
+          <Text style={styles.charCount}>
+            {message.length} / {MAX_AGENT_MESSAGE_LENGTH.toLocaleString('ru-RU')}
           </Text>
         </View>
-        {!state.sending ? <Text style={styles.sendIcon}>🤖</Text> : null}
-      </Pressable>
+        <TextInput
+          style={[styles.textarea, actionsBlocked && styles.disabled]}
+          value={message}
+          onChangeText={(value) => {
+            setMessage(value);
+            if (state.error) {
+              agentSession.clearError();
+            }
+          }}
+          onKeyPress={handleMessageKeyPress}
+          multiline
+          maxLength={MAX_AGENT_MESSAGE_LENGTH}
+          placeholder="Например: Какие правила солёного языка?"
+          placeholderTextColor="#8FA0AD"
+          autoCapitalize="none"
+          autoCorrect={false}
+          textAlignVertical="top"
+          editable={!actionsBlocked}
+        />
+
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          style={styles.samplesScroll}
+          contentContainerStyle={styles.samples}
+        >
+          <Text style={styles.samplesLabel}>Подсказки:</Text>
+          {AGENT_SAMPLES.map((sample) => (
+            <Pressable
+              key={sample}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: actionsBlocked }}
+              disabled={actionsBlocked}
+              onPress={() => setMessage(sample)}
+              style={({ pressed }) => [
+                styles.chip,
+                actionsBlocked && styles.disabled,
+                pressed && !actionsBlocked && styles.chipPressed,
+              ]}
+            >
+              <Text numberOfLines={1} style={styles.chipText}>
+                {sample}
+              </Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+
+        {pending ? (
+          <Text style={styles.blockedHint}>
+            {state.pendingExpired
+              ? 'Срок подтверждения истёк — начни новый диалог, чтобы продолжить.'
+              : 'Сначала подтверди или отклони действие.'}
+          </Text>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Отправить сообщение агенту"
+          accessibilityState={{
+            disabled: actionsBlocked || !message.trim(),
+            busy: state.sending,
+          }}
+          disabled={actionsBlocked || !message.trim()}
+          onPress={() => {
+            void handleSend();
+          }}
+          style={({ pressed }) => [
+            styles.sendButton,
+            (actionsBlocked || !message.trim()) && styles.disabled,
+            pressed && !actionsBlocked && styles.pressed,
+          ]}
+        >
+          <View style={styles.sendLabelRow}>
+            {state.sending ? <ActivityIndicator size="small" color="#ffffff" /> : null}
+            <Text style={styles.sendButtonText}>
+              {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
+            </Text>
+          </View>
+          {!state.sending ? <Text style={styles.sendIcon}>→</Text> : null}
+        </Pressable>
+        <Text style={styles.shortcutHint}>
+          Enter — отправить · Shift + Enter — новая строка
+        </Text>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: '#fffdf8',
-    borderRadius: 26,
-    padding: 20,
-    marginBottom: 18,
-    borderWidth: 1,
-    borderColor: '#ffffff',
+    backgroundColor: colors.paper,
+    borderRadius: radii.card,
+    padding: 18,
+    marginBottom: 16,
+    borderWidth: 1.5,
+    borderColor: 'rgba(23,50,77,0.1)',
     overflow: 'hidden',
-    shadowColor: '#12313b',
+    shadowColor: colors.ink,
     shadowOpacity: 0.1,
     shadowRadius: 22,
-    shadowOffset: { width: 0, height: 12 },
+    shadowOffset: { width: 0, height: 10 },
     elevation: 4,
   },
   cardAccent: {
@@ -472,47 +660,71 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
-    height: 5,
-    backgroundColor: '#6a5acd',
+    height: 6,
+    backgroundColor: colors.lavender,
   },
   cardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
-    gap: 10,
-    marginBottom: 16,
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 12,
   },
-  cardIndex: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1.5,
-    color: '#4a3f9a',
-    marginBottom: 4,
+  cardTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    flexShrink: 1,
+  },
+  cardTitleCopy: {
+    flexShrink: 1,
+  },
+  stepBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.navy,
+    borderWidth: 2,
+    borderColor: colors.navy,
+  },
+  stepBadgeText: {
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.cyan,
   },
   cardTitle: {
-    fontSize: 23,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    color: '#12313b',
+    fontSize: 21,
+    fontWeight: '900',
+    letterSpacing: -0.5,
+    color: colors.ink,
+  },
+  cardSubtitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.muted,
+    marginTop: 1,
   },
   headerActions: {
     alignItems: 'flex-end',
-    gap: 7,
+    gap: 5,
     flexShrink: 1,
   },
   badge: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#eef0ff',
-    borderWidth: 1,
-    borderColor: '#d7d9f7',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: radii.pill,
+    backgroundColor: colors.lavenderSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(139,124,246,0.3)',
   },
   badgeText: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 8.5,
+    fontWeight: '900',
     letterSpacing: 0.4,
-    color: '#4a3f9a',
+    color: colors.lavenderDark,
   },
   resetButton: {
     paddingHorizontal: 8,
@@ -520,152 +732,211 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   resetButtonText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#4a3f9a',
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: colors.lavenderDark,
   },
   cardNote: {
-    marginBottom: 14,
-    fontSize: 14,
-    lineHeight: 21,
-    color: '#5d7379',
+    marginBottom: 10,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: colors.muted,
   },
   sessionBar: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderRadius: 12,
-    backgroundColor: 'rgba(18,49,59,0.045)',
-    marginBottom: 13,
+    backgroundColor: colors.navy,
+    borderWidth: 1,
+    borderColor: 'rgba(50,199,230,0.24)',
+    marginBottom: 10,
+  },
+  sessionStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  sessionDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 2,
+    backgroundColor: colors.cyan,
   },
   sessionText: {
-    fontSize: 11.5,
-    fontWeight: '700',
-    color: '#53696f',
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#D7F6FF',
+    flexShrink: 1,
   },
   conversationText: {
-    fontSize: 10.5,
-    color: '#5d7379',
+    fontSize: 10,
+    color: colors.muted,
+  },
+  transcriptScroll: {
+    flex: 1,
+    minHeight: 0,
   },
   transcript: {
-    gap: 10,
-    marginBottom: 12,
+    gap: 9,
+    paddingBottom: 4,
+    paddingRight: 4,
+  },
+  composer: {
+    flexShrink: 0,
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1.5,
+    borderTopColor: 'rgba(18,38,63,0.16)',
+    borderStyle: 'dashed',
+  },
+  empty: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 9,
+    padding: 11,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(139,124,246,0.34)',
+    backgroundColor: '#F7F4FF',
+  },
+  emptyMascot: {
+    width: 44,
+    height: 46,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.8)',
+    borderWidth: 1,
+    borderColor: 'rgba(139,124,246,0.2)',
+  },
+  emptyCopy: {
+    flex: 1,
+  },
+  emptyTitle: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: colors.lavenderDark,
+    marginBottom: 2,
   },
   emptyText: {
-    padding: 13,
-    borderRadius: 13,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(18,49,59,0.15)',
-    color: '#5d7379',
-    fontSize: 13,
-    lineHeight: 19,
-    backgroundColor: 'rgba(255,255,255,0.55)',
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: colors.muted,
   },
   message: {
-    paddingHorizontal: 13,
-    paddingVertical: 11,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
     borderRadius: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(18,49,59,0.12)',
-    backgroundColor: '#fffefb',
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: '#FFFEFB',
   },
   userMessage: {
-    backgroundColor: '#edf6f3',
-    borderColor: 'rgba(14,124,123,0.2)',
+    backgroundColor: colors.tealSoft,
+    borderColor: 'rgba(15,155,142,0.26)',
+  },
+  assistantMessage: {
+    borderColor: 'rgba(139,124,246,0.22)',
   },
   messageLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 9,
+    fontWeight: '900',
     letterSpacing: 0.9,
-    color: '#5d7379',
-    marginBottom: 5,
+    color: colors.muted,
+    marginBottom: 4,
+  },
+  userMessageLabel: {
+    color: colors.tealDark,
   },
   messageText: {
-    fontSize: 14.5,
-    lineHeight: 21,
-    color: '#12313b',
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.ink,
   },
   response: {
-    gap: 9,
+    gap: 8,
   },
   responseHead: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   providerBadge: {
     paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
+    paddingVertical: 4,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
   },
   providerMock: {
-    backgroundColor: '#fff2cc',
-    borderColor: '#efd383',
+    backgroundColor: colors.yellowSoft,
+    borderColor: 'rgba(255,212,59,0.65)',
   },
   providerReal: {
-    backgroundColor: '#e3f5ee',
-    borderColor: '#b4dfd0',
+    backgroundColor: colors.tealSoft,
+    borderColor: 'rgba(15,155,142,0.34)',
   },
   providerText: {
-    fontSize: 9,
-    fontWeight: '800',
+    fontSize: 8.5,
+    fontWeight: '900',
     letterSpacing: 0.4,
   },
   providerMockText: {
     color: '#754900',
   },
   providerRealText: {
-    color: '#0a5d50',
+    color: colors.tealDark,
   },
   statusBadge: {
     paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: '#e8f5f1',
+    paddingVertical: 4,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealSoft,
   },
   statusPending: {
-    backgroundColor: '#fff1e9',
+    backgroundColor: colors.yellowSoft,
   },
   statusLimit: {
-    backgroundColor: '#fff0ec',
+    backgroundColor: colors.coralSoft,
   },
   statusBadgeText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: '#12313b',
+    fontSize: 9,
+    fontWeight: '900',
+    color: colors.ink,
   },
   responseText: {
-    fontSize: 14.5,
-    lineHeight: 22,
-    color: '#12313b',
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.ink,
   },
   section: {
-    gap: 7,
+    gap: 6,
   },
   sectionLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 9,
+    fontWeight: '900',
     letterSpacing: 0.9,
-    color: '#5d7379',
+    color: colors.muted,
   },
   toolItem: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 8,
     borderRadius: 11,
-    borderWidth: 1,
-    borderColor: 'rgba(18,49,59,0.12)',
-    backgroundColor: 'rgba(18,49,59,0.03)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(139,124,246,0.22)',
+    backgroundColor: colors.lavenderSoft,
     gap: 4,
   },
   toolItemError: {
-    borderColor: 'rgba(147,48,27,0.25)',
-    backgroundColor: '#fff6f3',
+    borderColor: 'rgba(201,72,45,0.25)',
+    backgroundColor: colors.coralSoft,
   },
   toolHead: {
     flexDirection: 'row',
@@ -673,57 +944,54 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
   },
-  toolCode: {
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 5,
-    backgroundColor: 'rgba(18,49,59,0.07)',
-    color: '#12313b',
-    fontSize: 10.5,
-    fontWeight: '700',
+  toolIcon: {
+    fontSize: 11,
+    fontWeight: '900',
+    color: colors.lavenderDark,
   },
-  toolLabel: {
-    fontSize: 11.5,
-    color: '#5d7379',
+  toolAction: {
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.ink,
     flexShrink: 1,
   },
   toolStatus: {
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 999,
-    backgroundColor: '#e3f5ee',
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealSoft,
   },
   toolStatus_ok: {
-    backgroundColor: '#e3f5ee',
+    backgroundColor: '#D9F7E8',
   },
   toolStatus_error: {
-    backgroundColor: '#fff0ec',
+    backgroundColor: '#FFE1D8',
   },
   toolStatus_pending_confirmation: {
-    backgroundColor: '#fff2cc',
+    backgroundColor: colors.yellowSoft,
   },
   toolStatusText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: '#12313b',
+    fontSize: 9,
+    fontWeight: '900',
+    color: colors.ink,
   },
   toolSummary: {
-    fontSize: 12,
-    lineHeight: 17,
-    color: '#12313b',
+    fontSize: 11.5,
+    lineHeight: 16.5,
+    color: colors.ink,
   },
   toolArgs: {
-    fontSize: 10.5,
-    lineHeight: 15,
-    color: '#5d7379',
+    fontSize: 10,
+    lineHeight: 14.5,
+    color: colors.muted,
   },
   source: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 8,
     borderRadius: 11,
-    borderWidth: 1,
-    borderColor: 'rgba(14,124,123,0.18)',
-    backgroundColor: '#f1faf7',
+    borderWidth: 1.5,
+    borderColor: 'rgba(86,184,230,0.3)',
+    backgroundColor: colors.skySoft,
     gap: 4,
   },
   sourceHead: {
@@ -732,106 +1000,101 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
   },
-  sourceCode: {
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 5,
-    backgroundColor: 'rgba(18,49,59,0.07)',
-    color: '#12313b',
-    fontSize: 10.5,
-    fontWeight: '700',
+  sourceMark: {
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.lavenderDark,
   },
   sourceTitle: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#12313b',
+    fontSize: 12,
+    fontWeight: '800',
+    color: colors.ink,
     flexShrink: 1,
   },
   sourceText: {
-    fontSize: 12,
-    lineHeight: 17.5,
-    color: '#39545c',
-  },
-  notice: {
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-    borderRadius: 11,
-    backgroundColor: '#fff8e1',
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: '#e5c77a',
-    color: '#754900',
     fontSize: 11.5,
     lineHeight: 17,
+    color: colors.inkSoft,
+  },
+  notice: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 11,
+    backgroundColor: '#FFF8E1',
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(229,199,122,0.9)',
+    color: '#754900',
+    fontSize: 11,
+    lineHeight: 16.5,
   },
   errorBox: {
-    marginTop: 4,
-    marginBottom: 10,
-    paddingHorizontal: 13,
-    paddingVertical: 10,
-    borderRadius: 13,
-    backgroundColor: '#fff0ec',
-    borderWidth: 1,
-    borderColor: 'rgba(201,72,45,0.25)',
-    color: '#93301b',
-    fontSize: 13,
-    lineHeight: 18,
+    marginBottom: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: colors.coralSoft,
+    borderWidth: 1.5,
+    borderColor: 'rgba(201,72,45,0.24)',
+    color: colors.danger,
+    fontSize: 12,
+    lineHeight: 17,
   },
   confirmation: {
-    padding: 14,
+    padding: 10,
     borderRadius: 15,
-    borderWidth: 1,
-    borderColor: 'rgba(255,123,90,0.35)',
-    backgroundColor: '#fff7ef',
-    marginBottom: 14,
-    gap: 6,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,122,89,0.4)',
+    backgroundColor: '#FFF7E8',
+    marginBottom: 8,
+    gap: 4,
   },
   confirmationExpired: {
-    borderColor: 'rgba(201,72,45,0.3)',
-    backgroundColor: '#fff0ec',
+    borderColor: 'rgba(201,72,45,0.32)',
+    backgroundColor: colors.coralSoft,
   },
   confirmationHead: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   confirmationLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
+    fontSize: 9,
+    fontWeight: '900',
     letterSpacing: 0.9,
-    color: '#91402a',
+    color: '#91402A',
   },
   confirmationSummary: {
-    fontSize: 13.5,
-    fontWeight: '700',
-    lineHeight: 19,
-    color: '#12313b',
+    fontSize: 13,
+    fontWeight: '800',
+    lineHeight: 18.5,
+    color: colors.ink,
   },
   confirmationArgs: {
     paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: 9,
-    backgroundColor: 'rgba(18,49,59,0.05)',
-    color: '#12313b',
-    fontSize: 11,
-    lineHeight: 16,
+    backgroundColor: 'rgba(23,50,77,0.05)',
+    color: colors.ink,
+    fontSize: 10.5,
+    lineHeight: 15.5,
   },
   confirmationMeta: {
-    fontSize: 11,
-    color: '#5d7379',
+    fontSize: 10.5,
+    color: colors.muted,
   },
   confirmationNote: {
-    fontSize: 11,
-    lineHeight: 16,
-    color: '#5d7379',
+    fontSize: 10.5,
+    lineHeight: 15.5,
+    color: colors.muted,
   },
   confirmationExpiredNote: {
-    fontSize: 11.5,
-    lineHeight: 17,
-    color: '#93301b',
-    fontWeight: '700',
+    fontSize: 11,
+    lineHeight: 16.5,
+    color: colors.danger,
+    fontWeight: '800',
   },
   confirmationActions: {
     flexDirection: 'row',
@@ -846,26 +1109,26 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 12,
     paddingVertical: 9,
-    borderRadius: 10,
-    borderWidth: 1,
+    borderRadius: 11,
+    borderWidth: 1.5,
   },
   confirmApprove: {
-    backgroundColor: '#0a5d61',
-    borderColor: '#0a5d61',
+    backgroundColor: colors.tealDark,
+    borderColor: colors.tealDark,
   },
   confirmApproveText: {
-    fontSize: 12.5,
-    fontWeight: '800',
-    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.white,
   },
   confirmReject: {
-    backgroundColor: '#ffffff',
+    backgroundColor: colors.white,
     borderColor: 'rgba(147,48,27,0.3)',
   },
   confirmRejectText: {
-    fontSize: 12.5,
-    fontWeight: '800',
-    color: '#93301b',
+    fontSize: 12,
+    fontWeight: '900',
+    color: colors.danger,
   },
   fieldHead: {
     flexDirection: 'row',
@@ -875,69 +1138,78 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   fieldLabel: {
-    fontSize: 10.5,
-    fontWeight: '800',
+    fontSize: 10,
+    fontWeight: '900',
     letterSpacing: 0.9,
-    color: '#5d7379',
+    color: colors.inkSoft,
   },
   charCount: {
-    fontSize: 10.5,
-    fontWeight: '600',
-    color: '#849699',
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#8293A5',
   },
   textarea: {
-    minHeight: 88,
+    minHeight: 76,
     borderWidth: 1.5,
-    borderColor: 'rgba(18,49,59,0.12)',
+    borderColor: colors.line,
     borderRadius: 15,
-    paddingHorizontal: 13,
-    paddingVertical: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
     fontSize: 15,
-    lineHeight: 22,
-    color: '#12313b',
-    backgroundColor: '#fffefb',
+    lineHeight: 20,
+    color: colors.ink,
+    backgroundColor: '#FFFEFB',
     textAlignVertical: 'top',
+  },
+  samplesScroll: {
+    flexGrow: 0,
+    marginTop: 8,
+    marginBottom: 8,
   },
   samples: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
+    alignItems: 'center',
     gap: 6,
-    marginTop: 10,
-    marginBottom: 12,
+    paddingRight: 8,
+  },
+  samplesLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.muted,
   },
   chip: {
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: 'rgba(18,49,59,0.12)',
-    backgroundColor: '#ffffff',
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: colors.white,
     maxWidth: '100%',
   },
   chipPressed: {
-    backgroundColor: '#eef6f3',
+    backgroundColor: colors.lavenderSoft,
   },
   chipText: {
     fontSize: 11.5,
-    fontWeight: '700',
-    color: '#4a3f9a',
+    fontWeight: '800',
+    color: colors.lavenderDark,
   },
   blockedHint: {
-    marginBottom: 9,
-    fontSize: 11.5,
-    lineHeight: 17,
-    fontWeight: '700',
-    color: '#93301b',
+    marginBottom: 6,
+    fontSize: 11,
+    lineHeight: 16,
+    fontWeight: '800',
+    color: colors.danger,
   },
   sendButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
-    paddingHorizontal: 16,
+    paddingHorizontal: 15,
     paddingVertical: 13,
-    borderRadius: 15,
-    backgroundColor: '#4a3f9a',
+    borderRadius: radii.control,
+    backgroundColor: colors.lavenderDark,
   },
   sendLabelRow: {
     flexDirection: 'row',
@@ -947,11 +1219,20 @@ const styles = StyleSheet.create({
   },
   sendButtonText: {
     fontSize: 14.5,
-    fontWeight: '800',
-    color: '#ffffff',
+    fontWeight: '900',
+    color: colors.white,
   },
   sendIcon: {
     fontSize: 18,
+    lineHeight: 20,
+    fontWeight: '900',
+    color: colors.white,
+  },
+  shortcutHint: {
+    marginTop: 5,
+    textAlign: 'center',
+    fontSize: 9.5,
+    color: '#7D8FA1',
   },
   pressed: {
     opacity: 0.86,

@@ -69,9 +69,14 @@ _DEFAULT_IDEA = GeneratedIdea(
 
 _QUOTED_TEXT_RE = re.compile(r"«([^»]+)»|\"([^\"]+)\"|'([^']+)'")
 _TRANSLATE_COMMAND_RE = re.compile(
-    r"(?:переведи|перевести|закодируй|посоли|декодируй|расшифруй|сохрани|сохранить)\s+"
+    r"(?:переведи|перевести|закодируй|посоли|декодируй|расшифруй|сохрани|сохранить|"
+    r"запомни|запомните|запомнить|запиши|запишите)\s+"
     r"(?:пожалуйста\s+)?(.+)",
     re.IGNORECASE,
+)
+_GREETING_RE = re.compile(
+    r"^(?:привет(?:ик)?|здравствуй(?:те)?|хай|hello|hi|салют|доброе утро|"
+    r"добрый день|добрый вечер)(?![a-z])"
 )
 _TARGET_PREFIXES = (
     "на солёный язык ",
@@ -109,6 +114,10 @@ _TRAILING_SUFFIXES = (
     " на обычный",
     " обратно",
 )
+
+
+def _is_greeting(normalized: str) -> bool:
+    return bool(_GREETING_RE.match(normalized.strip()))
 
 
 def _extract_text(message: str) -> str:
@@ -257,9 +266,15 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
             wants_encode = True
             wants_decode = True
 
-        wants_save = bool(re.search(r"(?:сохрани|сохраните)(?:\s|$)", normalized)) or (
-            "сохранить" in normalized
-            and not normalized.startswith("как ")
+        wants_save = bool(
+            re.search(
+                r"(?:сохрани|сохраните|запомни|запомните|запиши|запишите)"
+                r"(?:\s|$|[,.!?:])",
+                normalized,
+            )
+        ) or (
+            any(verb in normalized for verb in ("сохранить", "запомнить", "записать"))
+            and not normalized.startswith(("как ", "что ", "зачем "))
             and "?" not in normalized
         )
         wants_count = (
@@ -325,6 +340,40 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
                 success_prefix="Перевод на обычный язык",
             )
 
+        observer_keywords = (
+            "как сервис",
+            "как сейчас работает",
+            "как работает сервис",
+            "состояние сервиса",
+            "работал за",
+            "токен",
+            "стоимост",
+            "самые дорогие",
+            "дорог",
+            "дольше всего",
+            "медленн",
+            "инструмент",
+            "ошиб",
+            "доля ошиб",
+            "повторн",
+            "изменилось",
+            "сравн",
+            "метрик",
+            "мониторинг",
+            "нагрузк",
+            "сколько запросов",
+            "количество запросов",
+            "время ответа",
+            "самые медленные",
+        )
+        if any(keyword in normalized for keyword in observer_keywords):
+            return self._observer_completion(
+                user_text,
+                normalized,
+                payloads,
+                available_tools,
+            )
+
         knowledge_keywords = (
             "salttalk",
             "солен",
@@ -341,6 +390,8 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
             "как работает",
             "как устроен",
             "что умеет",
+            "что умеешь",
+            "кто ты",
             "зачем нужен",
             "база знаний",
             "rag",
@@ -351,12 +402,19 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
         if any(keyword in normalized for keyword in knowledge_keywords):
             return self._knowledge_completion(user_text, payloads, available_tools)
 
+        if _is_greeting(normalized):
+            return ToolCallingCompletion(
+                content=(
+                    "Привет! 👋 Я твой цифровой напарник SaltTalk. Готов посолить слова, "
+                    "сохранить фразу или рассказать о правилах SaltTalk — с чего начнём?"
+                ),
+                tool_calls=(),
+            )
+
         return ToolCallingCompletion(
             content=(
-                "Mock-режим агента: доступны детерминированные сценарии перевода, "
-                "«Переведи „текст“ на солёный и верни обратно», «Сохрани „текст“ "
-                "на солёный язык», запросы истории/количества сохранённых переводов "
-                "и вопросы о правилах, API и возможностях SaltTalk."
+                "Пока не умею выполнять эту задачу. Попробуй попросить меня перевести "
+                "фразу, сохранить перевод, показать историю или рассказать о SaltTalk."
             ),
             tool_calls=(),
         )
@@ -439,6 +497,20 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
                         ),
                     ),
                 )
+            error = last_payload.get("error") if isinstance(last_payload, dict) else None
+            error_code = error.get("code") if isinstance(error, dict) else None
+            if error_code in {
+                "client_id_required",
+                "conversation_id_required",
+                "confirmation_unavailable",
+            }:
+                return ToolCallingCompletion(
+                    content=(
+                        "Чтобы сохранить перевод, нужно начать диалог в чате — "
+                        "напиши сообщение ещё раз, и я попрошу подтверждение."
+                    ),
+                    tool_calls=(),
+                )
             return ToolCallingCompletion(
                 content=(
                     "Не удалось сохранить перевод: "
@@ -471,6 +543,270 @@ class MockAIProvider(AIProvider, ToolCallingProvider):
                     1,
                 ),
             ),
+        )
+
+    def _observer_completion(
+        self,
+        user_text: str,
+        normalized: str,
+        payloads: list[dict[str, Any] | None],
+        available_tools: set[str],
+    ) -> ToolCallingCompletion:
+        if "monitoring_observer" not in available_tools:
+            return ToolCallingCompletion(
+                content="Инструмент monitoring_observer недоступен в этом окружении.",
+                tool_calls=(),
+            )
+        if "изменилось" in normalized or "сравн" in normalized:
+            report_type = "comparison"
+        elif "самые дорогие" in normalized or "дорог" in normalized:
+            report_type = "expensive"
+        elif (
+            "дольше всего" in normalized
+            or "медленн" in normalized
+            or "время ответа" in normalized
+        ):
+            report_type = "slowest"
+        elif "инструмент" in normalized:
+            report_type = "tools"
+        elif "ошиб" in normalized or "повторн" in normalized or "доля" in normalized:
+            report_type = "errors"
+        else:
+            report_type = "summary"
+        if "за последний час" in normalized or "последний час" in normalized:
+            period = "1h"
+        elif "сегодня" in normalized or "за день" in normalized:
+            period = "today"
+        elif "неделю" in normalized or "7 дней" in normalized:
+            period = "7d"
+        elif "6 час" in normalized:
+            period = "6h"
+        elif "24" in normalized or "сутки" in normalized:
+            period = "24h"
+        else:
+            period = "1h"
+        include_test = any(
+            keyword in normalized for keyword in ("тестов", "синтет", "controlled")
+        )
+        if not payloads:
+            return ToolCallingCompletion(
+                content=None,
+                tool_calls=(
+                    self._make_call(
+                        "monitoring_observer",
+                        {
+                            "report_type": report_type,
+                            "period": period,
+                            "limit": 5,
+                            "include_test_events": include_test,
+                        },
+                        1,
+                    ),
+                ),
+            )
+        last_payload = payloads[-1]
+        data = _extracted_data(last_payload)
+        if data is None:
+            return ToolCallingCompletion(
+                content=(
+                    "Не удалось получить метрики: "
+                    f"{_tool_error_message(last_payload)}."
+                ),
+                tool_calls=(),
+            )
+        facts = data.get("facts")
+        if not isinstance(facts, dict):
+            return ToolCallingCompletion(
+                content="Инструмент Observer вернул неожиданный результат.",
+                tool_calls=(),
+            )
+        period_data = data.get("period") if isinstance(data.get("period"), dict) else {}
+        period_label = (
+            f"{period_data.get('start', '?')} — {period_data.get('end', '?')}"
+            if period_data
+            else "период не указан"
+        )
+        missing = data.get("missing_data")
+        if not isinstance(missing, list):
+            missing = facts.get("missing_data")
+        missing_text = (
+            f"\nНедостающие данные: {', '.join(str(item) for item in missing)}"
+            if isinstance(missing, list) and missing
+            else ""
+        )
+        test_note = (
+            "\nУчитывались тестовые события (include_test_events=true)."
+            if data.get("include_test_events") is True
+            else ""
+        )
+
+        def _metric(value: Any) -> Any:
+            return "нет данных" if value is None else value
+        if report_type == "expensive":
+            items = facts.get("items")
+            if not isinstance(items, list) or not items:
+                cost_note = (
+                    "Данные о стоимости отсутствуют для части или всех запросов."
+                    if facts.get("requests_without_cost", 0)
+                    else "Стоимость запросов недоступна или запросов нет."
+                )
+                return ToolCallingCompletion(
+                    content=f"Период: {period_label}. {cost_note}{missing_text}",
+                    tool_calls=(),
+                )
+            lines = [f"Период: {period_label}. Самые дорогие запросы:"]
+            for item in items[:3]:
+                if isinstance(item, dict):
+                    lines.append(
+                        f"- {item.get('operation')} ({item.get('provider')}/"
+                        f"{item.get('model')}): {item.get('estimated_cost')} "
+                        f"{item.get('currency') or ''}, "
+                        f"{item.get('total_tokens')} tokens, "
+                        f"{item.get('duration_seconds')} s"
+                    )
+            if facts.get("requests_without_cost", 0):
+                lines.append(
+                    f"Запросов без оценки стоимости: {facts.get('requests_without_cost')}"
+                )
+            return ToolCallingCompletion(
+                content="\n".join(lines) + missing_text,
+                tool_calls=(),
+            )
+        if report_type == "slowest":
+            items = facts.get("items")
+            if not isinstance(items, list) or not items:
+                return ToolCallingCompletion(
+                    content=f"Период: {period_label}. Данных о запросах нет.{missing_text}",
+                    tool_calls=(),
+                )
+            lines = [f"Период: {period_label}. Самые медленные запросы:"]
+            for item in items[:3]:
+                if isinstance(item, dict):
+                    lines.append(
+                        f"- {item.get('operation')} ({item.get('model')}): "
+                        f"{item.get('duration_seconds')} s, "
+                        f"status={item.get('status')}"
+                    )
+            return ToolCallingCompletion(
+                content="\n".join(lines) + missing_text,
+                tool_calls=(),
+            )
+        if report_type == "tools":
+            items = facts.get("items")
+            lines = [
+                f"Период: {period_label}. Вызовов инструментов: "
+                f"{facts.get('total_calls')}, успешных: {facts.get('successes')}, "
+                f"ошибок: {facts.get('errors')}."
+            ]
+            if isinstance(items, list):
+                for item in items[:5]:
+                    if isinstance(item, dict):
+                        lines.append(
+                            f"- {item.get('tool')}: calls={item.get('calls')}, "
+                            f"ok={item.get('successes')}, "
+                            f"errors={item.get('errors')}"
+                        )
+            return ToolCallingCompletion(
+                content="\n".join(lines) + missing_text,
+                tool_calls=(),
+            )
+        if report_type == "comparison":
+            changes = facts.get("changes")
+            current = facts.get("current")
+            previous = facts.get("previous")
+            lines = [f"Период: {period_label}. Сравнение с предыдущим периодом:"]
+            if isinstance(current, dict):
+                cost = current.get("estimated_cost")
+                currency = current.get("currency") or ""
+                lines.append(
+                    f"Запросов сейчас: {_metric(current.get('requests_count'))}, "
+                    f"ошибок: {_metric(current.get('errors_count'))}, "
+                    f"токенов total: {_metric(current.get('total_tokens'))}, "
+                    f"стоимость: {_metric(cost)}"
+                    + (f" {currency}" if currency else "")
+                )
+            if isinstance(previous, dict):
+                lines.append(
+                    f"В предыдущем периоде запросов: "
+                    f"{_metric(previous.get('requests_count'))}, "
+                    f"ошибок: {_metric(previous.get('errors_count'))}, "
+                    f"токенов total: {_metric(previous.get('total_tokens'))}"
+                )
+            if isinstance(changes, dict):
+                for field, label in (
+                    ("requests_count", "Изменение числа запросов"),
+                    ("errors_count", "Изменение числа ошибок"),
+                ):
+                    change = changes.get(field)
+                    if isinstance(change, dict):
+                        percent = change.get("percent_change")
+                        percent_text = (
+                            f"{percent:.2f}%"
+                            if isinstance(percent, (int, float))
+                            else "нет данных"
+                        )
+                        lines.append(
+                            f"{label}: {_metric(change.get('delta'))} "
+                            f"(percent={percent_text})"
+                        )
+            return ToolCallingCompletion(
+                content="\n".join(lines) + test_note + missing_text,
+                tool_calls=(),
+            )
+        if report_type == "errors":
+            err = facts
+            rate = err.get("error_rate")
+            rate_text = f"{rate:.2%}" if isinstance(rate, (int, float)) else "нет данных"
+            lines = [
+                f"Период: {period_label}.",
+                f"Запросов: {err.get('requests_count')}, ошибок: "
+                f"{err.get('errors_count')}, доля ошибок: {rate_text}.",
+                f"Повторы: attempts={err.get('retry_attempts')}, "
+                f"success={err.get('retry_successes')}, "
+                f"failure={err.get('retry_failures')}.",
+            ]
+            for key in ("request_errors", "model_errors", "tool_errors"):
+                items = err.get(key)
+                if isinstance(items, list) and items:
+                    lines.append(f"{key}: {json.dumps(items, ensure_ascii=False)}")
+            return ToolCallingCompletion(
+                content="\n".join(lines) + test_note + missing_text,
+                tool_calls=(),
+            )
+        summary = facts
+        rate = summary.get("error_rate")
+        rate_text = (
+            f"{rate:.2%}" if isinstance(rate, (int, float)) else "нет данных"
+        )
+        cost_text = (
+            f"{summary.get('estimated_cost')} {summary.get('currency') or ''} "
+            f"(pricing_source={summary.get('pricing_source')})"
+            if summary.get("cost_available")
+            else "нет данных (стоимость недоступна)"
+        )
+        tokens = (
+            f"input={_metric(summary.get('input_tokens'))}, "
+            f"output={_metric(summary.get('output_tokens'))}, "
+            f"total={_metric(summary.get('total_tokens'))}"
+        )
+        return ToolCallingCompletion(
+            content=(
+                f"Период: {period_label}.\n"
+                f"Запросов: {summary.get('requests_count')}, "
+                f"модельных вызовов: {summary.get('model_calls_count')}.\n"
+                f"Ошибок: {summary.get('errors_count')}, доля ошибок: {rate_text}.\n"
+                f"Токены: {tokens}.\n"
+                f"Оценочная стоимость: {cost_text}.\n"
+                f"Время ответа (среднее/макс): "
+                f"{_metric(summary.get('avg_response_time_seconds'))} / "
+                f"{_metric(summary.get('max_response_time_seconds'))} с.\n"
+                f"Повторы: attempts={summary.get('retry_attempts')}, "
+                f"success={summary.get('retry_successes')}, "
+                f"failure={summary.get('retry_failures')}.\n"
+                f"Вызовов инструментов: {summary.get('tool_calls_count')}."
+                f"{test_note}{missing_text}"
+            ),
+            tool_calls=(),
         )
 
     def _history_completion(

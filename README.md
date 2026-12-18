@@ -1,7 +1,9 @@
-# SaltTalk — Day32 / M1–M4
+# SaltTalk — Day33 / M1–M5
 
 SaltTalk — переводчик с обычного русского языка на детский «солёный язык» и обратно,
-а также AI-помощник, который придумывает забавную фразу по запросу и объясняет её смысл.
+а также дружелюбный AI-напарник с инструментами, RAG и подтверждениями и компактное
+AI-улучшение фразы. Интерфейс оформлен в стиле **Cute Hacker / Kids Coding Lab**
+(**Word Hacking Playground**) с маскотом-солонкой-хакером Солькой.
 
 Монорепозиторий содержит три слоя:
 
@@ -30,10 +32,22 @@ web и mobile по-прежнему не дублируют запросы к ba
   контекстов), подтверждением «Скопировано» и сообщением при ошибке копирования;
 - очистка текста, результата и ошибок переводчика;
 - обработка пустого ввода и ошибок API (включая недоступный backend);
-- отдельный блок AI-помощника: запрос/тема, обычная фраза, солёный перевод, объяснение,
-  копирование солёной фразы, очистка полей и результата;
-- честное отображение AI: бейдж `MOCK · без вызова AI-модели`, поля `provider`, `is_mock`,
-  `model`, `notice`; для реального провайдера — бейдж `AI · provider / model`;
+- карточка результата с солёной фразой, оригиналом, объяснением смысла и копированием;
+- компактное контекстное действие «✨ Улучшить с AI» рядом с результатом: раскрывает
+  поле темы, вызывает `POST /api/ai/generate` и показывает AI-вариант с солёной фразой,
+  оригиналом и объяснением без отдельной дублирующей карточки AI-помощника;
+- один самостоятельный раздел «Мой AI-напарник» с диалогом, историей, инструментами
+  в виде понятных действий («Перевести», «Расшифровать», «Найти объяснение», «Сохранить
+  результат»), базой знаний и подтверждениями;
+- шапка **SaltTalk / Word Hacking Playground** с маскотом, приветствием «Привет, юный
+  хакер! 👾», человекочитаемым статусом («Всё работает», «Подключаемся...», «Помощник
+  временно недоступен») и навигацией «Переводчик / AI-помощник»;
+- визуальный стиль Cute Hacker / Kids Coding Lab: молочный фон с пиксельной сеткой,
+  бирюзовый и cyan, жёлтый, коралловый, лавандовый, тёмно-синие терминальные панели,
+  анимация превращения фразы, отклик копирования и маскот Солька;
+- технические поля `provider`, `is_mock`, `model`, `conversation_id` и служебные подписи
+  скрыты из пользовательского интерфейса; диагностика доступна только в dev-режиме
+  (`?debug=1` для Web, `EXPO_PUBLIC_DEV_DIAGNOSTICS=1` для Mobile);
 - адаптивная вёрстка, видимый фокус, `aria-live` и `role="alert"` для обратной связи.
 
 ### Что работает в Mobile (React Native / Expo)
@@ -43,9 +57,15 @@ web и mobile по-прежнему не дублируют запросы к ba
 - копирование результата и солёной AI-фразы через `expo-clipboard` с подтверждением
   «Скопировано» и сообщением при ошибке;
 - очистка полей, результата и ошибок переводчика;
-- AI-помощник: тема/запрос, обычная фраза, солёный перевод, объяснение, копирование
-  солёной фразы, очистка;
-- честный mock/real статус: бейдж, `provider`, `is_mock`, `model`, `notice`;
+- карточка результата с солёной фразой, оригиналом, объяснением смысла и копированием;
+- компактное действие «✨ Улучшить с AI» в карточке результата: поле темы, AI-вариант
+  с солёной фразой, оригиналом, объяснением и копированием без отдельной карточки
+  AI-помощника;
+- один самостоятельный раздел «Мой AI-напарник» с историей, понятными действиями,
+  базой знаний и подтверждениями;
+- единый стиль Cute Hacker / Kids Coding Lab, маскот Солька-хакер, тёмные терминальные
+  панели, анимация появления результата и дружелюбные пустые состояния;
+- человекочитаемый статус сервиса вместо технических provider/mock-подписей;
 - `KeyboardAvoidingView`, `SafeAreaView`, адаптация под узкие экраны и увеличенные поля.
 
 **Статус M2:** `READY`. Native-приложение не запускалось на iOS/Android симуляторе в этом
@@ -1040,22 +1060,26 @@ Nullable/optional поля повторяют backend: `client_id`, `conversatio
 
 ### Web UI (`web/src/AgentPanel.tsx`)
 
-Добавлена карточка 03 «AI-агент»: ввод сообщения (до 1 000 символов), сценарии-подсказки,
-транскрипт «Вы/Агент», ответы с честным `MOCK · без вызова AI-модели` бейджем и `notice`,
-последовательный список вызовов инструментов со статусами/аргументами/сводками, блок
-«Источники RAG» с id/заголовком/текстом, карточка подтверждения с отдельными кнопками
-«Подтвердить»/«Отклонить», отображение срока действия и истекшего состояния, строка
-`conversation_id`, кнопка «Новый диалог». Существующие карточки переводчика и AI-помощника
-сохранены; общий клиент вынесен в `web/src/api.ts`.
+Раздел «Мой AI-напарник»: ввод сообщения (до 1 000 символов), сценарии-подсказки,
+транскрипт «Ты/Напарник», friendly-статусы, действия напарника в виде понятных карточек
+(«Перевести», «Расшифровать», «Найти объяснение», «Сохранить результат») со статусами и
+сводками, блок «Найдено в базе знаний», карточка подтверждения с отдельными кнопками
+«Подтвердить»/«Отклонить», отображение срока действия и истекшего состояния, кнопка
+«Новый диалог». Технические `provider`/`mock`/`model`/`conversation_id` и сырые аргументы
+инструментов не показываются пользователю. Основной блок переводчика и его карточка
+результата сохранены; генерация фразы вынесена в компактное действие внутри результата.
+Общий клиент вынесен в `web/src/api.ts`.
 
 ### Mobile UI (`mobile/src/AgentPanel.tsx`)
 
 Тот же сценарий и те же состояния на React Native: `TextInput`, карточка транскрипта,
-tool trace, RAG-источники, `ActivityIndicator` на время запроса/подтверждения, отдельные
-`Pressable` «Подтвердить»/«Отклонить», блокировка повторного клика, expired-состояние,
-«Новый диалог», честный mock-бейдж/notice. Используются только общие `@salttalk/contracts`,
-`@salttalk/api-client` и `createAgentSession`; отдельной backend-логики нет. Существующие
-переводчик и AI-помощник сохранены.
+понятные действия напарника, источники из базы знаний, `ActivityIndicator` на время
+запроса/подтверждения, отдельные `Pressable` «Подтвердить»/«Отклонить», блокировка
+повторного клика, expired-состояние, «Новый диалог». Технические provider/mock-подписи,
+`conversation_id` и сырые аргументы инструментов скрыты из пользовательского интерфейса.
+Используются только общие `@salttalk/contracts`, `@salttalk/api-client` и
+`createAgentSession`; отдельной backend-логики нет. Переводчик сохранён, генерация фразы
+доступна из компактного действия в карточке результата.
 
 ### Проверки Day32 M4
 
@@ -1073,6 +1097,201 @@ tool trace, RAG-источники, `ActivityIndicator` на время запр
   `client_id`/`conversation_id`/pending, истечение подтверждения, ошибка 502 без фиктивного
   успеха, регрессия переводчика и AI-помощника.
 - Реальные AI API/платные сервисы/EAS/VPS не запускались.
+
+---
+
+## Day 33 — Monitoring и Agent Observer
+
+### Архитектура мониторинга
+
+```text
+backend (FastAPI, :8000 internal)
+  ├─ /metrics                         Prometheus exposition (внутренний)
+  ├─ /internal/monitoring/*           API телеметрии/Observer (внутренний)
+  ├─ SQLite telemetry_* tables        подробные события запросов/инструментов
+  └─ MonitoringScheduler              ежедневный отчёт + проверка алертов
+
+prometheus (:9090, bind 127.0.0.1) ──scrape──► backend:8000/metrics
+        │
+        └─ datasource ──► grafana (:3000, bind 127.0.0.1)
+                         auto-provisioned dashboard "SaltTalk — Agent Observer"
+
+backend ──► TelegramNotifier (только при TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
+```
+
+Все сервисы входят в существующий `docker-compose.yml` и запускаются одной командой
+`./scripts/deploy-local.sh` (она также проверяет readiness Prometheus `/-/ready` и Grafana
+`/api/health`). Остановка: `./scripts/stop-local.sh` — использует `docker compose down` без
+`-v`, поэтому volumes сохраняются.
+
+Адреса по умолчанию (публикуются только на `127.0.0.1`):
+
+- Prometheus: `http://localhost:9090`
+- Grafana: `http://localhost:3000` (по умолчанию `admin` / пароль из
+  `GRAFANA_ADMIN_PASSWORD`, задайте свой; `GF_USERS_ALLOW_SIGN_UP=false`)
+- SaltTalk Web/API: адрес из вывода `deploy-local.sh` (как раньше, через Nginx)
+
+Volumes: `salttalk-data` (SQLite SaltTalk), `prometheus-data`, `grafana-data`.
+`deploy/nginx/default.conf` явно возвращает `404` для `/metrics` и `/internal/*`, поэтому
+внутренние метрики не публикуются через Nginx. Backend-порт наружу не опубликован.
+
+### Метрики каждого обращения к модели
+
+Инструментирование находится в реальной точке вызова провайдера
+(`backend/app/monitoring/instrumentation.py`, вызывается из `AgentRunner` и
+`/api/ai/generate`). OpenAI-совместимый провайдер разбирает `usage` ответа
+(`prompt_tokens`/`completion_tokens`/`total_tokens`, а также input/output-варианты);
+mock-провайдер usage не возвращает.
+
+Основные метрики Prometheus (все с меткой `test_event="false|true"` для отделения
+контролируемых тестовых событий):
+
+| Метрика | Назначение |
+|---|---|
+| `salttalk_model_requests_total{provider,model,is_mock,status,test_event}` | Количество вызовов модели/провайдера |
+| `salttalk_model_request_duration_seconds` | Время ответа провайдера (histogram) |
+| `salttalk_model_tokens_total{direction="input|output|total",provider,model,is_mock,source,test_event}` | Токены, только из фактического `usage` провайдера |
+| `salttalk_model_usage_unavailable_total{reason="usage_missing|usage_partial",...}` | Вызовы без полного usage |
+| `salttalk_model_estimated_cost_total{currency,price_source="configured",...}` | Оценочная стоимость только по явно заданной цене |
+| `salttalk_model_cost_unavailable_total{reason="usage_unavailable|usage_incomplete|price_unavailable",...}` | Стоимость не подтверждена (не считается нулевой) |
+| `salttalk_agent_requests_total{operation,provider,model,is_mock,status,test_event}` | Запросы `agent_chat` / `agent_confirm` / `ai_generate` |
+| `salttalk_agent_request_duration_seconds` | Общее время обработки запроса агентом (histogram) |
+| `salttalk_http_request_duration_seconds{method,route,status}` | Время HTTP-запроса |
+| `salttalk_tool_calls_total{tool,status,test_event}` | Вызовы инструментов (`ok`/`error`/`pending_confirmation`) |
+| `salttalk_tool_errors_total{tool,error_code,test_event}` | Ошибки инструментов |
+| `salttalk_tool_duration_seconds` | Время выполнения инструмента (histogram) |
+| `salttalk_errors_total{stage,error_type,operation,test_event}` | Ошибки по этапу и безопасному типу |
+| `salttalk_model_retry_attempts_total` и `salttalk_model_retry_outcomes_total` | Повторные попытки и их успешность |
+| `salttalk_synthetic_events_total{kind}` | Явно помеченные controlled test events |
+
+Метки ограничены allowlist-значениями (`provider`, `model`, `tool`, `stage`, `error_type`,
+`operation`, `status`); пользовательские тексты, prompts, `client_id`, `conversation_id`,
+сообщения ошибок и персональные данные в labels и телеметрию не записываются. В
+`telemetry_*` SQLite-таблицах хранятся только обезличенные события/агрегаты и `request_id`.
+
+### API метрик и Observer
+
+Внутренние endpoints (не проксируются Nginx; при заданном `MONITORING_API_TOKEN` требуют
+`Authorization: Bearer <token>` или `X-Monitoring-Token`):
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/metrics` | Prometheus exposition |
+| GET | `/internal/monitoring/summary` | Агрегированная сводка за период (`period=15m|1h|6h|24h|7d|today` или `start/end`, максимум 7 дней) |
+| GET | `/internal/monitoring/comparison` | Сравнение с предыдущим равным периодом |
+| GET | `/internal/monitoring/requests` | Детальные обезличенные записи (`limit` ≤ 100) |
+| GET | `/internal/monitoring/requests/expensive` | Самые дорогие запросы (`limit` ≤ 20; только с рассчитанной стоимостью) |
+| GET | `/internal/monitoring/requests/slowest` | Самые медленные запросы (`limit` ≤ 20) |
+| GET | `/internal/monitoring/tools` | Статистика инструментов по вызовам/ошибкам/времени |
+| GET | `/internal/monitoring/errors` | Ошибки по этапам/типам и retry-статистика |
+| GET | `/internal/monitoring/reports` | Сохранённые отчёты |
+| POST | `/internal/monitoring/reports/daily` | Сформировать ежедневный отчёт сейчас |
+| GET | `/internal/monitoring/alerts` | События алертов |
+| POST | `/internal/monitoring/alerts/evaluate` | Проверить пороги сейчас (`include_test_events` опционально) |
+| POST | `/internal/monitoring/simulate` | Controlled test event (`error`/`delay`), только при `MONITORING_TEST_MODE=true` |
+
+Agent Observer реализован как отдельный read-only инструмент `monitoring_observer` в
+статическом `ToolRegistry`. Он получает фактические данные через API-слой телеметрии и
+возвращает `source`, `period`, `facts`, `missing_data`, `include_test_events`. Агент обязан
+сначала вызвать этот инструмент для вопросов о состоянии/стоимости/ошибках/времени,
+указывать период и фактические числа, отдельно перечислять отсутствующие данные, не
+придумывать причины ошибок и различать факты и гипотезы. Mock-провайдер имеет
+детерминированные сценарии для таких вопросов (перевод, стоимость, самые дорогие/медленные,
+инструменты, ошибки, сравнение периодов).
+
+### Конфигурация стоимости моделей
+
+Стоимость считается **только** при наличии точной записи `provider/model` в
+`MODEL_PRICING_JSON` и одновременно известных input/output tokens:
+
+```env
+MODEL_PRICING_JSON={"openai/gpt-4o-mini":{"input_per_million":0.15,"output_per_million":0.60,"currency":"USD"}}
+```
+
+Формула: `input_tokens/1e6 * input_per_million + output_tokens/1e6 * output_per_million`.
+Без usage или без записи для конкретной модели `estimated_cost=null`, `currency=null`,
+`pricing_source="unavailable"`, инкрементируется
+`salttalk_model_cost_unavailable_total`; нулевая стоимость не считается подтверждённой.
+Явно заданная нулевая цена в конфигурации считается настроенной (`price_source="configured"`).
+
+### Отчёты по расписанию и Telegram
+
+`MonitoringScheduler` запускает фоновую задачу ежедневного отчёта (`DAILY_REPORT_INTERVAL_SECONDS`,
+по умолчанию 86400 с), период — предыдущие 24 часа. Отчёт содержит количество запросов,
+токены, оценочную стоимость, среднее/максимальное время ответа, долю ошибок, повторы,
+самые дорогие/медленные запросы и топ инструментов; сохраняется локально в SQLite
+(`telemetry_reports`) со статусом доставки (`delivered` / `not_configured` / `failed`).
+Без `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` внешняя отправка не выполняется, статус —
+`not_configured`; фиктивная доставка не создаётся. При наличии обоих credentials отправка
+идёт через Telegram Bot API (`sendMessage`), токен не попадает в отчёт/ошибки.
+
+Фактический пример локального отчёта (mock-провайдер не возвращает usage, поэтому
+токены и стоимость честно помечены как недоступные):
+
+```text
+SaltTalk — ежедневный отчёт
+Период: 2026-12-15T11:43:37.763402+00:00 — 2026-12-16T11:43:37.763402+00:00
+Запросов: 1
+Токены: input=нет данных, output=нет данных, total=нет данных
+Оценочная стоимость: unavailable (нет usage или настроенной цены)
+Время ответа (среднее/макс, с): 0.0003 / 0.0003
+Доля ошибок: 0.00%
+Повторы: attempts=0, success=0, failure=0
+Самые медленные запросы:
+  - agent_chat mock/mock-salt-v1: cost=нет данных , duration=0.0318s
+Инструменты:
+  - translate_text: calls=1, ok=1, errors=0
+Недостающие данные: usage_unavailable, estimated_cost_unavailable
+```
+
+При наличии provider usage и настроенной цены отчёт показывает, например,
+`Токены: input=150, output=30, total=180` и `Оценочная стоимость: 0.000210 USD
+(pricing_source=configured)` — этот расчёт проверен в тестах.
+
+### Алерты и безопасная проверка ошибки
+
+Настраиваемые пороги (`ALERT_*`): доля ошибок в окне (`ALERT_ERROR_RATE_THRESHOLD`, 0 —
+отключить), дневной бюджет (`ALERT_DAILY_BUDGET` + `ALERT_CURRENCY`), среднее время ответа
+(`ALERT_RESPONSE_TIME_SECONDS`, 0 — отключить), окно `ALERT_WINDOW_MINUTES`, cooldown
+`ALERT_COOLDOWN_SECONDS`. При срабатывании создаётся событие в `telemetry_alerts` с
+фактическим значением, порогом и сообщением; повторная отправка подавляется уникальным
+`dedupe_key` на cooldown-окно. Уведомление идёт через TelegramNotifier (если настроен),
+иначе событие сохраняется локально со статусом `not_configured`. Фоновая проверка —
+`ALERT_EVALUATION_INTERVAL_SECONDS`, ручная — `POST /internal/monitoring/alerts/evaluate`.
+
+Безопасная проверка поломки (не затрагивает production-поведение, выключена по умолчанию):
+
+```bash
+# 1. В .env: MONITORING_TEST_MODE=true, при необходимости задайте пороги
+# 2. Успешные запросы
+curl -sS -X POST http://127.0.0.1:8081/api/agent/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Переведи «мама» на солёный язык"}'
+# 3. Controlled error и задержка (помечаются test_event=true и видны в /metrics с этой меткой).
+# /internal/* не проксируется через Nginx, поэтому локально вызываем backend напрямую:
+curl -sS -X POST http://127.0.0.1:8000/internal/monitoring/simulate \
+  -H 'Content-Type: application/json' -d '{"kind":"error"}'
+curl -sS -X POST http://127.0.0.1:8000/internal/monitoring/simulate \
+  -H 'Content-Type: application/json' -d '{"kind":"delay","delay_seconds":0.2}'
+# 4. Сводка с тестовыми событиями и проверка алертов
+curl -sS 'http://127.0.0.1:8000/internal/monitoring/summary?period=1h&include_test_events=true'
+curl -sS -X POST 'http://127.0.0.1:8000/internal/monitoring/alerts/evaluate?include_test_events=true'
+# 5. Observer-вопрос агенту (mock-режим): "Как сервис работал за последний час с тестовыми событиями?"
+```
+
+Примечание: `/internal/*` не проксируется через Nginx; в Docker-стеке эти endpoints
+доступны только с backend внутри сети контейнеров (или локально при прямом запуске uvicorn),
+поэтому пример выше для `simulate` использует `http://127.0.0.1:8000` при локальном
+backend. Для удалённой/будущей VPS-конфигурации оставьте `MONITORING_BIND=127.0.0.1` и
+публикуйте только защищённый reverse proxy при необходимости.
+
+### Grafana dashboard
+
+Dashboard `monitoring/grafana/dashboards/salttalk-agent-observer.json` автоматически
+загружается через provisioning и содержит 9 панелей: количество запросов; input/output
+tokens; оценочная стоимость; время ответа; ошибки и error rate; повторные попытки; вызовы
+инструментов; успешность инструментов; самые медленные операции. Панели фильтруют
+`test_event="false"`.
 
 ---
 

@@ -1,19 +1,48 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 
 import type { AgentChatResponse, AgentToolTrace } from '@salttalk/contracts';
 import {
   agentStatusLabel,
-  agentToolLabel,
   agentToolStatusLabel,
   formatPendingExpiry,
-  summarizePendingArguments,
   summarizeToolResult,
 } from '@salttalk/api-client';
 
 import { agentSession } from './agent-session';
+import { Mascot } from './Mascot';
 
 const MAX_AGENT_MESSAGE_LENGTH = 1_000;
+const NEAR_BOTTOM_THRESHOLD_PX = 72;
+
+const TOOL_ACTION_LABELS: Readonly<Record<string, string>> = {
+  translate_text: 'Перевести',
+  decode_text: 'Расшифровать',
+  search_knowledge: 'Найти объяснение',
+  save_translation: 'Сохранить результат',
+  get_translation_history: 'История переводов',
+  count_translations: 'Посчитать переводы',
+  monitoring_observer: 'Проверить состояние',
+};
+
+function toolActionLabel(tool: string): string {
+  return TOOL_ACTION_LABELS[tool] ?? 'Действие напарника';
+}
+
+function friendlyAgentError(error: { message: string; status: number | null }): string {
+  if (error.status === 503) {
+    return 'Помощник временно недоступен. Попробуй чуть позже.';
+  }
+  if (error.status === 502) {
+    return 'Напарник не смог ответить. Попробуй ещё раз.';
+  }
+  if (error.status === null) {
+    return 'Не удалось связаться с напарником. Проверь соединение и попробуй ещё раз.';
+  }
+  return error.message
+    .replace(/^SaltTalk API:\s*/, '')
+    .replace(/\s*\(HTTP \d+[^)]*\)\.?$/, '');
+}
 
 const AGENT_SAMPLES = [
   'Какие правила солёного языка?',
@@ -27,26 +56,20 @@ function cx(...values: Array<string | false | null | undefined>): string {
   return values.filter(Boolean).join(' ');
 }
 
-function isSubmitShortcut(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
-  return (event.metaKey || event.ctrlKey) && event.key === 'Enter';
-}
-
 function ToolCallRow({ trace }: { trace: AgentToolTrace }) {
   const summary = summarizeToolResult(trace);
   return (
     <li className={cx('agent-tool-item', `agent-tool-${trace.status}`)}>
       <div className="agent-tool-head">
-        <code>{trace.tool}</code>
-        <span>{agentToolLabel(trace.tool)}</span>
+        <span className="agent-tool-icon" aria-hidden="true">
+          ▸
+        </span>
+        <strong className="agent-tool-action">{toolActionLabel(trace.tool)}</strong>
         <span className={cx('agent-tool-status', `agent-tool-status-${trace.status}`)}>
           {agentToolStatusLabel(trace.status)}
         </span>
       </div>
       {summary && <p className="agent-tool-summary">{summary}</p>}
-      <details className="agent-tool-details">
-        <summary>Аргументы вызова</summary>
-        <pre>{JSON.stringify(trace.arguments, null, 2)}</pre>
-      </details>
     </li>
   );
 }
@@ -55,16 +78,6 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
   return (
     <div className="agent-response">
       <div className="agent-response-head">
-        <span
-          className={cx(
-            'provider-badge',
-            response.is_mock ? 'provider-mock' : 'provider-real',
-          )}
-        >
-          {response.is_mock
-            ? 'MOCK · без вызова AI-модели'
-            : `AI · ${response.provider} / ${response.model}`}
-        </span>
         <span className={cx('agent-status-tag', `agent-status-${response.status}`)}>
           {agentStatusLabel(response.status)}
         </span>
@@ -74,7 +87,7 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
 
       {response.tool_calls.length > 0 && (
         <div className="agent-tool-calls">
-          <span className="agent-section-label">Вызовы инструментов</span>
+          <span className="agent-section-label">Действия напарника</span>
           <ol>
             {response.tool_calls.map((trace, index) => (
               <ToolCallRow key={`${trace.id}-${trace.tool}-${index}`} trace={trace} />
@@ -85,11 +98,13 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
 
       {response.sources.length > 0 && (
         <div className="agent-sources">
-          <span className="agent-section-label">Источники RAG</span>
+          <span className="agent-section-label">Найдено в базе знаний</span>
           {response.sources.map((source) => (
             <div className="agent-source" key={source.id}>
               <div className="agent-source-head">
-                <code>[{source.id}]</code>
+                <span className="agent-source-mark" aria-hidden="true">
+                  ✦
+                </span>
                 <strong>{source.title}</strong>
               </div>
               <p>{source.text}</p>
@@ -97,8 +112,6 @@ function AssistantResponseView({ response }: { response: AgentChatResponse }) {
           ))}
         </div>
       )}
-
-      {response.notice && <p className="mock-notice">{response.notice}</p>}
     </div>
   );
 }
@@ -110,6 +123,13 @@ export function AgentPanel() {
     agentSession.getState,
   );
   const [message, setMessage] = useState('');
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const initialScrollDoneRef = useRef(false);
+  const previousMessageCountRef = useRef(0);
+  const forceScrollToBottomRef = useRef(false);
+  const sendInFlightRef = useRef(false);
+  const isComposingRef = useRef(false);
 
   useEffect(() => {
     void agentSession.hydrate();
@@ -122,24 +142,75 @@ export function AgentPanel() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const latestResponse = [...state.messages]
-    .reverse()
-    .find((item) => item.kind === 'assistant')?.response;
+  useEffect(() => {
+    const container = transcriptRef.current;
+    if (!container || !state.hydrated) {
+      return;
+    }
+    const messageCount = state.messages.length;
+    if (!initialScrollDoneRef.current) {
+      initialScrollDoneRef.current = true;
+      previousMessageCountRef.current = messageCount;
+      container.scrollTop = container.scrollHeight;
+      isNearBottomRef.current = true;
+      return;
+    }
+    if (messageCount === 0) {
+      previousMessageCountRef.current = 0;
+      container.scrollTop = 0;
+      isNearBottomRef.current = true;
+      return;
+    }
+    const grew = messageCount > previousMessageCountRef.current;
+    previousMessageCountRef.current = messageCount;
+    if (!grew) {
+      return;
+    }
+    if (forceScrollToBottomRef.current) {
+      forceScrollToBottomRef.current = false;
+      container.scrollTop = container.scrollHeight;
+      isNearBottomRef.current = true;
+      return;
+    }
+    const lastMessage = state.messages[messageCount - 1];
+    if (lastMessage?.kind === 'user' || isNearBottomRef.current) {
+      container.scrollTop = container.scrollHeight;
+      isNearBottomRef.current = true;
+    }
+  }, [state.hydrated, state.messages]);
+
   const pending = state.pendingConfirmation;
   const actionsBlocked =
     !state.hydrated || state.sending || state.confirming || pending !== null;
+  const companionStatus = !state.hydrated
+    ? 'Подключаемся...'
+    : state.sending
+      ? 'Напарник думает...'
+      : state.confirming
+        ? 'Сохраняем...'
+        : pending
+          ? state.pendingExpired
+            ? 'Подтверждение истекло'
+            : 'Ждём твоего решения'
+          : 'Напарник на связи';
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (actionsBlocked) {
+    if (actionsBlocked || sendInFlightRef.current) {
       return;
     }
     const cleaned = message.trim();
     if (!cleaned) {
       return;
     }
+    sendInFlightRef.current = true;
+    forceScrollToBottomRef.current = true;
     setMessage('');
-    await agentSession.sendMessage(cleaned);
+    try {
+      await agentSession.sendMessage(cleaned);
+    } finally {
+      sendInFlightRef.current = false;
+    }
   }
 
   async function handleConfirm(approved: boolean): Promise<void> {
@@ -147,26 +218,55 @@ export function AgentPanel() {
   }
 
   async function handleNewConversation(): Promise<void> {
+    sendInFlightRef.current = false;
+    forceScrollToBottomRef.current = false;
+    isNearBottomRef.current = true;
     setMessage('');
     await agentSession.startNewConversation();
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
-    if (isSubmitShortcut(event)) {
-      event.preventDefault();
-      event.currentTarget.form?.requestSubmit();
+  function handleTranscriptScroll(): void {
+    const container = transcriptRef.current;
+    if (!container) {
+      return;
     }
+    const distanceToBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    isNearBottomRef.current = distanceToBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (event.key !== 'Enter') {
+      return;
+    }
+    if (
+      event.nativeEvent.isComposing ||
+      isComposingRef.current ||
+      event.nativeEvent.keyCode === 229
+    ) {
+      return;
+    }
+    if (event.shiftKey || event.altKey) {
+      return;
+    }
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
   }
 
   return (
-    <section className="card agent-card" aria-labelledby="agent-title">
+    <section id="agent" className="card card-agent" aria-labelledby="agent-title">
       <div className="card-head">
-        <div>
-          <p className="card-index">03</p>
-          <h3 id="agent-title">AI-агент</h3>
+        <div className="card-title-group">
+          <span className="step-badge step-badge-lavender" aria-hidden="true">
+            02
+          </span>
+          <div>
+            <h3 id="agent-title">Мой AI-напарник</h3>
+            <p className="card-subtitle">Чат · подсказки · сохранение</p>
+          </div>
         </div>
         <div className="agent-head-actions">
-          <span className="card-badge card-badge-agent">инструменты · RAG</span>
+          <span className="card-badge card-badge-lavender">перевести · найти · сохранить</span>
           <button
             type="button"
             className="clear-button agent-reset-button"
@@ -188,76 +288,83 @@ export function AgentPanel() {
       </div>
 
       <p className="card-note">
-        Агент переводит текст, ищет ответ в базе знаний SaltTalk и может сохранить перевод.
-        Сохранение выполняется только после отдельного подтверждения. Ключи AI-провайдера
-        остаются на backend.
+        Переводит фразы, ищет ответы в базе знаний SaltTalk, показывает историю и сохраняет
+        результаты только после отдельного подтверждения.
       </p>
 
       <div className="agent-session-bar">
-        <span>
-          {!state.hydrated && 'Загружаем состояние агента…'}
-          {state.hydrated && latestResponse?.is_mock && 'MOCK · без вызова AI-модели'}
-          {state.hydrated &&
-            latestResponse &&
-            !latestResponse.is_mock &&
-            `AI · ${latestResponse.provider} / ${latestResponse.model}`}
-          {state.hydrated && !latestResponse && 'Готов к запросу'}
-        </span>
-        <span className="agent-conversation-id">
-          {state.conversationId ? `Диалог: ${state.conversationId}` : 'Новый диалог'}
+        <span className="agent-session-status">
+          <span className="agent-session-dot" aria-hidden="true" />
+          {companionStatus}
         </span>
       </div>
 
-      <div className="agent-transcript" aria-live="polite">
-        {state.messages.length === 0 && (
-          <p className="agent-empty">
-            Напишите запрос агенту: например, попросите перевести фразу, найти правило или
-            сохранить перевод.
+      <div
+        ref={transcriptRef}
+        className="agent-transcript"
+        role="log"
+        aria-label="История сообщений напарника"
+        aria-live="polite"
+        onScroll={handleTranscriptScroll}
+      >
+        <div className="agent-messages">
+          {state.messages.length === 0 && (
+            <div className="agent-empty">
+              <span className="agent-empty-mascot" aria-hidden="true">
+                <Mascot size="sm" />
+              </span>
+              <div>
+                <strong>Йо! Я твой цифровой напарник.</strong>
+                <p>
+                  Давай разберёмся со словами! Попроси перевести фразу, найти объяснение,
+                  показать историю или сохранить результат — сохранение подтвердим отдельной
+                  кнопкой.
+                </p>
+              </div>
+            </div>
+          )}
+          {state.messages.map((entry) =>
+            entry.kind === 'user' ? (
+              <div className="agent-message agent-message-user" key={entry.id}>
+                <span className="agent-message-label">Ты</span>
+                <p>{entry.text}</p>
+              </div>
+            ) : (
+              <div className="agent-message agent-message-assistant" key={entry.id}>
+                <span className="agent-message-label">Напарник</span>
+                <AssistantResponseView response={entry.response} />
+              </div>
+            ),
+          )}
+        </div>
+      </div>
+
+      <div className="agent-composer">
+        {state.error && (
+          <p className="error-box" role="alert">
+            {friendlyAgentError(state.error)}
           </p>
         )}
-        {state.messages.map((entry) =>
-          entry.kind === 'user' ? (
-            <div className="agent-message agent-message-user" key={entry.id}>
-              <span className="agent-message-label">Вы</span>
-              <p>{entry.text}</p>
-            </div>
-          ) : (
-            <div className="agent-message agent-message-assistant" key={entry.id}>
-              <span className="agent-message-label">Агент</span>
-              <AssistantResponseView response={entry.response} />
-            </div>
-          ),
-        )}
-      </div>
 
-      {state.error && (
-        <p className="error-box" role="alert">
-          {state.error.message}
-          {state.error.status !== null ? ` (HTTP ${state.error.status})` : ''}
-        </p>
-      )}
-
-      {pending && (
-        <div
-          className={cx(
-            'agent-confirmation',
-            state.pendingExpired && 'agent-confirmation-expired',
-          )}
-          aria-label="Подтверждение действия агента"
-        >
+        {pending && (
+          <div
+            className={cx(
+              'agent-confirmation',
+              state.pendingExpired && 'agent-confirmation-expired',
+            )}
+            aria-label="Подтверждение действия агента"
+          >
           <div className="agent-confirmation-head">
-            <span className="agent-section-label">Требуется подтверждение</span>
-            <code>{pending.tool}</code>
+            <span className="agent-section-label">Подтверди действие</span>
           </div>
           <p className="agent-confirmation-summary">{pending.summary}</p>
-          <pre className="agent-confirmation-args">{summarizePendingArguments(pending)}</pre>
           <p className="agent-confirmation-meta">
             Действует до: {formatPendingExpiry(pending.expires_at)}
           </p>
           {state.pendingExpired ? (
             <p className="agent-confirmation-expired-note" role="status">
               Срок действия подтверждения истёк. Подтвердить или отклонить это действие уже
-              нельзя — начните новый диалог.
+              нельзя — начни новый диалог.
             </p>
           ) : (
             <p className="agent-confirmation-note">
@@ -276,7 +383,7 @@ export function AgentPanel() {
               }
             >
               {state.confirming && state.confirmingDecision === 'approve' && (
-                <span className="spinner spinner-dark" aria-hidden="true" />
+                <span className="spinner" aria-hidden="true" />
               )}
               {state.confirming && state.confirmingDecision === 'approve'
                 ? 'Подтверждаем…'
@@ -293,7 +400,7 @@ export function AgentPanel() {
               }
             >
               {state.confirming && state.confirmingDecision === 'reject' && (
-                <span className="spinner" aria-hidden="true" />
+                <span className="spinner spinner-dark" aria-hidden="true" />
               )}
               {state.confirming && state.confirmingDecision === 'reject'
                 ? 'Отклоняем…'
@@ -301,76 +408,83 @@ export function AgentPanel() {
             </button>
           </div>
         </div>
-      )}
-
-      <form onSubmit={handleSubmit} className="agent-form">
-        <div className="field-head">
-          <label className="field-label" htmlFor="agent-message">
-            Сообщение агенту
-          </label>
-          <div className="field-tools">
-            <span className="char-count">
-              {message.length} / {MAX_AGENT_MESSAGE_LENGTH.toLocaleString('ru-RU')}
-            </span>
-          </div>
-        </div>
-        <textarea
-          id="agent-message"
-          className="textarea textarea-agent"
-          value={message}
-          onChange={(event) => {
-            setMessage(event.target.value);
-            if (state.error) {
-              agentSession.clearError();
-            }
-          }}
-          onKeyDown={handleKeyDown}
-          rows={3}
-          maxLength={MAX_AGENT_MESSAGE_LENGTH}
-          placeholder="Например: Какие правила солёного языка?"
-          disabled={actionsBlocked}
-        />
-
-        <div className="samples">
-          <span className="samples-label">Сценарии:</span>
-          {AGENT_SAMPLES.map((sample) => (
-            <button
-              key={sample}
-              type="button"
-              className="chip chip-agent"
-              onClick={() => setMessage(sample)}
-              disabled={actionsBlocked}
-            >
-              {sample}
-            </button>
-          ))}
-        </div>
-
-        {pending && (
-          <p className="agent-blocked-hint">
-            {state.pendingExpired
-              ? 'Срок подтверждения истёк — начните новый диалог, чтобы продолжить.'
-              : 'Сначала подтвердите или отклоните действие.'}
-          </p>
         )}
 
-        <button
-          type="submit"
-          className="primary-button primary-button-agent"
-          disabled={actionsBlocked || !message.trim()}
-        >
-          <span className="primary-button-label">
-            {state.sending && <span className="spinner" aria-hidden="true" />}
-            {state.sending ? 'Агент думает…' : 'Отправить агенту'}
-          </span>
-          <span className="primary-button-icon" aria-hidden="true">
-            {state.sending ? '' : '🤖'}
-          </span>
-        </button>
-        <p className="shortcut-hint">
-          <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> — отправить сообщение
-        </p>
-      </form>
+        <form onSubmit={handleSubmit} className="agent-form">
+          <div className="field-head">
+            <label className="field-label" htmlFor="agent-message">
+              Сообщение агенту
+            </label>
+            <div className="field-tools">
+              <span className="char-count">
+                {message.length} / {MAX_AGENT_MESSAGE_LENGTH.toLocaleString('ru-RU')}
+              </span>
+            </div>
+          </div>
+          <textarea
+            id="agent-message"
+            className="textarea textarea-agent"
+            value={message}
+            onChange={(event) => {
+              setMessage(event.target.value);
+              if (state.error) {
+                agentSession.clearError();
+              }
+            }}
+            onKeyDown={handleKeyDown}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+            }}
+            rows={2}
+            maxLength={MAX_AGENT_MESSAGE_LENGTH}
+            placeholder="Например: Какие правила солёного языка?"
+            disabled={actionsBlocked}
+          />
+
+          <div className="samples agent-samples">
+            <span className="samples-label">Подсказки:</span>
+            {AGENT_SAMPLES.map((sample) => (
+              <button
+                key={sample}
+                type="button"
+                className="chip chip-agent"
+                onClick={() => setMessage(sample)}
+                disabled={actionsBlocked}
+              >
+                {sample}
+              </button>
+            ))}
+          </div>
+
+          {pending && (
+            <p className="agent-blocked-hint">
+              {state.pendingExpired
+                ? 'Срок подтверждения истёк — начни новый диалог, чтобы продолжить.'
+                : 'Сначала подтверди или отклони действие.'}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            className="primary-button primary-button-agent"
+            disabled={actionsBlocked || !message.trim()}
+          >
+            <span className="primary-button-label">
+              {state.sending && <span className="spinner" aria-hidden="true" />}
+              {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
+            </span>
+            <span className="primary-button-icon" aria-hidden="true">
+              {state.sending ? '' : '→'}
+            </span>
+          </button>
+          <p className="shortcut-hint">
+            <kbd>Enter</kbd> — отправить · <kbd>Shift</kbd> + <kbd>Enter</kbd> — новая строка
+          </p>
+        </form>
+      </div>
     </section>
   );
 }

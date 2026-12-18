@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import dataclass
@@ -36,6 +37,12 @@ AGENT_MAX_TOOL_RESULT_CHARS_DEFAULT = 8_000
 AGENT_MAX_TOOL_RESULT_CHARS_LIMIT = 50_000
 AGENT_CONFIRMATION_TTL_SECONDS_DEFAULT = 300.0
 AGENT_CONFIRMATION_TTL_SECONDS_LIMIT = 1800.0
+AI_MAX_RETRIES_LIMIT = 5
+AI_RETRY_BACKOFF_SECONDS_MAX = 30.0
+ALERT_WINDOW_MINUTES_LIMIT = 1440
+ALERT_COOLDOWN_SECONDS_LIMIT = 86400
+ALERT_EVALUATION_INTERVAL_LIMIT = 3600.0
+DAILY_REPORT_INTERVAL_LIMIT = 604800.0
 
 DEFAULT_DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "salttalk.sqlite3"
 DEFAULT_KNOWLEDGE_DIR = Path(__file__).resolve().parent / "rag" / "knowledge"
@@ -70,6 +77,23 @@ class Settings:
     database_path: str = str(DEFAULT_DATABASE_PATH)
     knowledge_dir: str = str(DEFAULT_KNOWLEDGE_DIR)
     agent_confirmation_ttl_seconds: float = AGENT_CONFIRMATION_TTL_SECONDS_DEFAULT
+    # Day 33: monitoring, retries, cost config, notifications and alerts.
+    ai_max_retries: int = 0
+    ai_retry_backoff_seconds: float = 0.2
+    model_pricing_json: str = "{}"
+    monitoring_api_token: str | None = None
+    monitoring_test_mode: bool = False
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    alert_error_rate_threshold: float = 0.25
+    alert_daily_budget: float | None = None
+    alert_currency: str = "USD"
+    alert_response_time_seconds: float = 15.0
+    alert_window_minutes: int = 15
+    alert_cooldown_seconds: int = 300
+    alert_evaluation_interval_seconds: float = 60.0
+    daily_report_interval_seconds: float = 86400.0
+    monitoring_scheduler_enabled: bool = True
 
     def __post_init__(self) -> None:
         if not 1 <= self.agent_max_tool_calls <= AGENT_MAX_TOOL_CALLS_LIMIT:
@@ -122,6 +146,132 @@ class Settings:
             raise ValueError("SALTALK_DB_PATH не должен быть пустым")
         if not self.knowledge_dir or not self.knowledge_dir.strip():
             raise ValueError("SALTALK_KNOWLEDGE_DIR не должен быть пустым")
+        if not 0 <= self.ai_max_retries <= AI_MAX_RETRIES_LIMIT:
+            raise ValueError(f"AI_MAX_RETRIES должен быть от 0 до {AI_MAX_RETRIES_LIMIT}")
+        if (
+            not math.isfinite(self.ai_retry_backoff_seconds)
+            or self.ai_retry_backoff_seconds < 0
+            or self.ai_retry_backoff_seconds > AI_RETRY_BACKOFF_SECONDS_MAX
+        ):
+            raise ValueError(
+                "AI_RETRY_BACKOFF_SECONDS должен быть от 0 до "
+                f"{AI_RETRY_BACKOFF_SECONDS_MAX:g}"
+            )
+        _validate_model_pricing_json(self.model_pricing_json)
+        if (
+            not math.isfinite(self.alert_error_rate_threshold)
+            or not 0 <= self.alert_error_rate_threshold <= 1
+        ):
+            raise ValueError("ALERT_ERROR_RATE_THRESHOLD должен быть от 0 до 1")
+        if self.alert_daily_budget is not None and (
+            not math.isfinite(self.alert_daily_budget) or self.alert_daily_budget <= 0
+        ):
+            raise ValueError("ALERT_DAILY_BUDGET должен быть больше 0 или пустым")
+        if not self.alert_currency or not self.alert_currency.strip():
+            raise ValueError("ALERT_CURRENCY не должен быть пустым")
+        if (
+            not math.isfinite(self.alert_response_time_seconds)
+            or self.alert_response_time_seconds < 0
+            or self.alert_response_time_seconds > 3600
+        ):
+            raise ValueError("ALERT_RESPONSE_TIME_SECONDS должен быть от 0 до 3600")
+        if not 1 <= self.alert_window_minutes <= ALERT_WINDOW_MINUTES_LIMIT:
+            raise ValueError(
+                f"ALERT_WINDOW_MINUTES должен быть от 1 до {ALERT_WINDOW_MINUTES_LIMIT}"
+            )
+        if not 1 <= self.alert_cooldown_seconds <= ALERT_COOLDOWN_SECONDS_LIMIT:
+            raise ValueError(
+                f"ALERT_COOLDOWN_SECONDS должен быть от 1 до {ALERT_COOLDOWN_SECONDS_LIMIT}"
+            )
+        if (
+            not math.isfinite(self.alert_evaluation_interval_seconds)
+            or self.alert_evaluation_interval_seconds <= 0
+            or self.alert_evaluation_interval_seconds > ALERT_EVALUATION_INTERVAL_LIMIT
+        ):
+            raise ValueError(
+                "ALERT_EVALUATION_INTERVAL_SECONDS должен быть больше 0 и не больше "
+                f"{ALERT_EVALUATION_INTERVAL_LIMIT:g}"
+            )
+        if (
+            not math.isfinite(self.daily_report_interval_seconds)
+            or self.daily_report_interval_seconds <= 0
+            or self.daily_report_interval_seconds > DAILY_REPORT_INTERVAL_LIMIT
+        ):
+            raise ValueError(
+                "DAILY_REPORT_INTERVAL_SECONDS должен быть больше 0 и не больше "
+                f"{DAILY_REPORT_INTERVAL_LIMIT:g}"
+            )
+
+
+def _validate_model_pricing_json(raw: str) -> None:
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("MODEL_PRICING_JSON должен быть корректным JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("MODEL_PRICING_JSON должен быть JSON-объектом")
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("MODEL_PRICING_JSON: ключ модели должен быть непустой строкой")
+        if not isinstance(value, dict):
+            raise ValueError("MODEL_PRICING_JSON: цена модели должна быть объектом")
+        for field in ("input_per_million", "output_per_million"):
+            amount = value.get(field)
+            if (
+                isinstance(amount, bool)
+                or not isinstance(amount, (int, float))
+                or not math.isfinite(float(amount))
+                or float(amount) < 0
+            ):
+                raise ValueError(
+                    f"MODEL_PRICING_JSON: {key}.{field} должно быть неотрицательным числом"
+                )
+        currency = value.get("currency")
+        if not isinstance(currency, str) or not currency.strip():
+            raise ValueError(
+                f"MODEL_PRICING_JSON: {key}.currency должна быть непустой строкой"
+            )
+
+
+def _parse_bool(name: str, raw: str | None, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    lowered = raw.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} должен быть true/false")
+
+
+def _parse_non_negative_float(
+    name: str,
+    raw: str | None,
+    *,
+    default: float,
+    maximum: float,
+) -> float:
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} должен быть числом от 0 до {maximum:g}") from exc
+    if not math.isfinite(value) or value < 0 or value > maximum:
+        raise ValueError(f"{name} должен быть числом от 0 до {maximum:g}")
+    return value
+
+
+def _parse_optional_positive_float(name: str, raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} должен быть положительным числом") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} должен быть положительным числом")
+    return value
 
 
 def _clean(value: str | None) -> str | None:
@@ -275,5 +425,77 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             default=AGENT_CONFIRMATION_TTL_SECONDS_DEFAULT,
             minimum=0.0,
             maximum=AGENT_CONFIRMATION_TTL_SECONDS_LIMIT,
+        ),
+        ai_max_retries=_parse_bounded_int(
+            "AI_MAX_RETRIES",
+            _clean(source.get("AI_MAX_RETRIES")),
+            default=0,
+            minimum=0,
+            maximum=AI_MAX_RETRIES_LIMIT,
+        ),
+        ai_retry_backoff_seconds=_parse_non_negative_float(
+            "AI_RETRY_BACKOFF_SECONDS",
+            _clean(source.get("AI_RETRY_BACKOFF_SECONDS")),
+            default=0.2,
+            maximum=AI_RETRY_BACKOFF_SECONDS_MAX,
+        ),
+        model_pricing_json=_clean(source.get("MODEL_PRICING_JSON")) or "{}",
+        monitoring_api_token=_clean(source.get("MONITORING_API_TOKEN")),
+        monitoring_test_mode=_parse_bool(
+            "MONITORING_TEST_MODE",
+            _clean(source.get("MONITORING_TEST_MODE")),
+            default=False,
+        ),
+        telegram_bot_token=_clean(source.get("TELEGRAM_BOT_TOKEN")),
+        telegram_chat_id=_clean(source.get("TELEGRAM_CHAT_ID")),
+        alert_error_rate_threshold=_parse_non_negative_float(
+            "ALERT_ERROR_RATE_THRESHOLD",
+            _clean(source.get("ALERT_ERROR_RATE_THRESHOLD")),
+            default=0.25,
+            maximum=1.0,
+        ),
+        alert_daily_budget=_parse_optional_positive_float(
+            "ALERT_DAILY_BUDGET",
+            _clean(source.get("ALERT_DAILY_BUDGET")),
+        ),
+        alert_currency=_clean(source.get("ALERT_CURRENCY")) or "USD",
+        alert_response_time_seconds=_parse_non_negative_float(
+            "ALERT_RESPONSE_TIME_SECONDS",
+            _clean(source.get("ALERT_RESPONSE_TIME_SECONDS")),
+            default=15.0,
+            maximum=3600.0,
+        ),
+        alert_window_minutes=_parse_bounded_int(
+            "ALERT_WINDOW_MINUTES",
+            _clean(source.get("ALERT_WINDOW_MINUTES")),
+            default=15,
+            minimum=1,
+            maximum=ALERT_WINDOW_MINUTES_LIMIT,
+        ),
+        alert_cooldown_seconds=_parse_bounded_int(
+            "ALERT_COOLDOWN_SECONDS",
+            _clean(source.get("ALERT_COOLDOWN_SECONDS")),
+            default=300,
+            minimum=1,
+            maximum=ALERT_COOLDOWN_SECONDS_LIMIT,
+        ),
+        alert_evaluation_interval_seconds=_parse_bounded_float(
+            "ALERT_EVALUATION_INTERVAL_SECONDS",
+            _clean(source.get("ALERT_EVALUATION_INTERVAL_SECONDS")),
+            default=60.0,
+            minimum=0.0,
+            maximum=ALERT_EVALUATION_INTERVAL_LIMIT,
+        ),
+        daily_report_interval_seconds=_parse_bounded_float(
+            "DAILY_REPORT_INTERVAL_SECONDS",
+            _clean(source.get("DAILY_REPORT_INTERVAL_SECONDS")),
+            default=86400.0,
+            minimum=0.0,
+            maximum=DAILY_REPORT_INTERVAL_LIMIT,
+        ),
+        monitoring_scheduler_enabled=_parse_bool(
+            "MONITORING_SCHEDULER_ENABLED",
+            _clean(source.get("MONITORING_SCHEDULER_ENABLED")),
+            default=True,
         ),
     )

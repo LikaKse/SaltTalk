@@ -19,6 +19,7 @@ from .base import (
     AIProviderError,
     ChatMessage,
     GeneratedIdea,
+    ModelUsage,
     ToolCallingCompletion,
     ToolCallingProvider,
     ToolCallRequest,
@@ -59,6 +60,37 @@ def _extract_json_object(raw_content: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise AIProviderError("AI-провайдер вернул JSON не в виде объекта.")
     return parsed
+
+
+def _token_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _parse_usage(data: Any) -> ModelUsage | None:
+    if not isinstance(data, dict):
+        return None
+    raw_usage = data.get("usage")
+    if not isinstance(raw_usage, dict):
+        return None
+    input_tokens = _token_count(
+        raw_usage.get("prompt_tokens", raw_usage.get("input_tokens"))
+    )
+    output_tokens = _token_count(
+        raw_usage.get("completion_tokens", raw_usage.get("output_tokens"))
+    )
+    total_tokens = _token_count(raw_usage.get("total_tokens"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    if input_tokens is None and output_tokens is None and total_tokens is None:
+        return None
+    return ModelUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        source="provider",
+    )
 
 
 class OpenAIProvider(AIProvider, ToolCallingProvider):
@@ -133,6 +165,7 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
         try:
             data = response.json()
             content = data["choices"][0]["message"]["content"]
+            usage = _parse_usage(data)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.") from exc
 
@@ -150,6 +183,7 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
         return GeneratedIdea(
             plain_phrase=plain_phrase.strip(),
             explanation=explanation.strip(),
+            usage=usage,
         )
 
     async def complete_with_tools(
@@ -215,6 +249,7 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
         try:
             data = response.json()
             message = data["choices"][0]["message"]
+            usage = _parse_usage(data)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AIProviderError("AI-провайдер вернул ответ неожиданного формата.") from exc
 
@@ -239,7 +274,11 @@ class OpenAIProvider(AIProvider, ToolCallingProvider):
         if not tool_calls and content is None:
             raise AIProviderError("AI-провайдер вернул пустой ответ.")
 
-        return ToolCallingCompletion(content=content, tool_calls=tuple(tool_calls))
+        return ToolCallingCompletion(
+            content=content,
+            tool_calls=tuple(tool_calls),
+            usage=usage,
+        )
 
 
 def _to_openai_message(message: ChatMessage) -> dict[str, Any]:

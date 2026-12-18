@@ -25,6 +25,22 @@ services:
       SALTALK_DB_PATH: "${SALTALK_DB_PATH:-/data/salttalk.sqlite3}"
       SALTALK_KNOWLEDGE_DIR: "${SALTALK_KNOWLEDGE_DIR:-}"
       AGENT_CONFIRMATION_TTL_SECONDS: "${AGENT_CONFIRMATION_TTL_SECONDS:-300}"
+      AI_MAX_RETRIES: "${AI_MAX_RETRIES:-0}"
+      AI_RETRY_BACKOFF_SECONDS: "${AI_RETRY_BACKOFF_SECONDS:-0.2}"
+      MODEL_PRICING_JSON: "${MODEL_PRICING_JSON:-}"
+      MONITORING_API_TOKEN: "${MONITORING_API_TOKEN:-}"
+      MONITORING_TEST_MODE: "${MONITORING_TEST_MODE:-false}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      ALERT_ERROR_RATE_THRESHOLD: "${ALERT_ERROR_RATE_THRESHOLD:-0.25}"
+      ALERT_DAILY_BUDGET: "${ALERT_DAILY_BUDGET:-}"
+      ALERT_CURRENCY: "${ALERT_CURRENCY:-USD}"
+      ALERT_RESPONSE_TIME_SECONDS: "${ALERT_RESPONSE_TIME_SECONDS:-15}"
+      ALERT_WINDOW_MINUTES: "${ALERT_WINDOW_MINUTES:-15}"
+      ALERT_COOLDOWN_SECONDS: "${ALERT_COOLDOWN_SECONDS:-300}"
+      ALERT_EVALUATION_INTERVAL_SECONDS: "${ALERT_EVALUATION_INTERVAL_SECONDS:-60}"
+      DAILY_REPORT_INTERVAL_SECONDS: "${DAILY_REPORT_INTERVAL_SECONDS:-86400}"
+      MONITORING_SCHEDULER_ENABLED: "${MONITORING_SCHEDULER_ENABLED:-true}"
     volumes:
       - salttalk-data:/data
     expose:
@@ -68,6 +84,71 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    init: true
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${MONITORING_BIND:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    networks:
+      - salttalk
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    init: true
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${MONITORING_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    networks:
+      - salttalk
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
@@ -98,3 +179,5 @@ networks:
 
 volumes:
   salttalk-data:
+  prometheus-data:
+  grafana-data:

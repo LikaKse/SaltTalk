@@ -16,6 +16,8 @@ from ..ai.base import (
     ToolCallingProvider,
 )
 from ..config import Settings
+from ..monitoring.instrumentation import call_model_with_observability
+from ..monitoring.service import TelemetryContext, TelemetryService
 from ..schemas import AgentHistoryMessage
 from ..storage import StorageError
 from .executor import (
@@ -105,11 +107,13 @@ class AgentRunner:
         provider: ToolCallingProvider,
         registry: ToolRegistry,
         settings: Settings,
+        telemetry: TelemetryService | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._provider = provider
         self._registry = registry
         self._settings = settings
+        self._telemetry = telemetry
         self._clock = clock
         self._executor = ToolExecutor(
             registry,
@@ -123,9 +127,14 @@ class AgentRunner:
         history: Sequence[AgentHistoryMessage] = (),
         *,
         context: ToolContext | None = None,
+        telemetry_context: TelemetryContext | None = None,
     ) -> AgentRunOutcome:
         messages = self.build_messages(message, history)
-        return await self.run_messages(messages, context=context)
+        return await self.run_messages(
+            messages,
+            context=context,
+            telemetry_context=telemetry_context,
+        )
 
     def build_messages(
         self,
@@ -139,6 +148,7 @@ class AgentRunner:
         messages: list[ChatMessage],
         *,
         context: ToolContext | None = None,
+        telemetry_context: TelemetryContext | None = None,
     ) -> AgentRunOutcome:
         """Продолжает рассуждение по переданному списку сообщений (мутирует его)."""
         resolved_context = context or ToolContext()
@@ -156,16 +166,34 @@ class AgentRunner:
                 return self._limit_outcome("deadline_exceeded", traces)
 
             model_turns += 1
-            try:
-                completion = await self._provider.complete_with_tools(
-                    messages,
-                    tool_definitions,
-                    timeout_seconds=remaining,
-                )
-            except (AINotConfiguredError, AIProviderError):
-                raise
-            except Exception as exc:
-                raise AIProviderError("AI-провайдер вернул ошибку.") from exc
+
+            async def _call_provider() -> Any:
+                try:
+                    return await self._provider.complete_with_tools(
+                        messages,
+                        tool_definitions,
+                        timeout_seconds=remaining,
+                    )
+                except (AINotConfiguredError, AIProviderError):
+                    raise
+                except Exception as exc:
+                    raise AIProviderError("AI-провайдер вернул ошибку.") from exc
+
+            completion = await call_model_with_observability(
+                telemetry=self._telemetry,
+                context=telemetry_context,
+                settings=self._settings,
+                provider_name=self._provider.name,
+                model=self._provider.model,
+                is_mock=self._provider.is_mock,
+                operation=(
+                    telemetry_context.operation
+                    if telemetry_context is not None
+                    else "agent_chat"
+                ),
+                call=_call_provider,
+                usage_extractor=lambda result: result.usage,
+            )
 
             if self._clock() >= deadline:
                 return self._limit_outcome("deadline_exceeded", traces)
@@ -185,27 +213,60 @@ class AgentRunner:
                 pending_view: PendingActionView | None = None
                 deadline_hit = False
 
+                def add_processed(
+                    prepared_item: PreparedToolCall,
+                    outcome_item: ToolOutcome | None,
+                    pending_item: PendingActionView | None,
+                    started_at: float,
+                ) -> None:
+                    duration = time.perf_counter() - started_at
+                    if pending_item is not None:
+                        tool_status = "pending_confirmation"
+                        tool_error = None
+                    elif outcome_item is not None and outcome_item.ok:
+                        tool_status = "ok"
+                        tool_error = None
+                    else:
+                        tool_status = "error"
+                        tool_error = (
+                            outcome_item.error_code
+                            if outcome_item is not None and outcome_item.error_code
+                            else "tool_execution_error"
+                        )
+                    if self._telemetry is not None:
+                        self._telemetry.record_tool_call(
+                            telemetry_context,
+                            tool=prepared_item.call.name,
+                            status=tool_status,
+                            duration_seconds=duration,
+                            error_code=tool_error,
+                            error_stage=(
+                                "tool_execution" if tool_status == "error" else None
+                            ),
+                        )
+                    processed.append((prepared_item, outcome_item, pending_item))
+
                 for call in requested_calls:
                     if self._clock() >= deadline:
                         deadline_hit = True
                         break
+                    call_started = time.perf_counter()
                     prepared = self._executor.prepare(call)
                     if prepared.error is not None:
-                        processed.append((prepared, prepared.error, None))
+                        add_processed(prepared, prepared.error, None, call_started)
                         continue
                     spec = prepared.spec
                     if spec is None:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="unknown_tool",
-                                    error_message="Инструмент не зарегистрирован.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="unknown_tool",
+                                error_message="Инструмент не зарегистрирован.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
                     if spec.read_only:
@@ -213,84 +274,79 @@ class AgentRunner:
                             prepared,
                             resolved_context,
                         )
-                        processed.append((prepared, outcome, None))
+                        add_processed(prepared, outcome, None, call_started)
                         continue
 
                     if not spec.requires_confirmation:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="tool_not_allowed",
-                                    error_message=(
-                                        "Изменяющие инструменты на этом этапе не поддерживаются."
-                                    ),
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="tool_not_allowed",
+                                error_message=(
+                                    "Изменяющие инструменты на этом этапе не поддерживаются."
                                 ),
-                                None,
-                            )
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
 
                     if not resolved_context.client_id:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="client_id_required",
-                                    error_message="Для сохранения нужен client_id.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="client_id_required",
+                                error_message="Для сохранения нужен client_id.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
                     if not resolved_context.conversation_id:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="conversation_id_required",
-                                    error_message="Для сохранения нужен conversation_id.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="conversation_id_required",
+                                error_message="Для сохранения нужен conversation_id.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
 
                     pending_service = resolved_context.pending_service
                     if pending_service is None:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="confirmation_unavailable",
-                                    error_message="Подтверждение действий недоступно.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="confirmation_unavailable",
+                                error_message="Подтверждение действий недоступно.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
 
                     validated = prepared.validated
                     if not isinstance(validated, SaveTranslationArgs):
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="tool_not_allowed",
-                                    error_message="Изменяющий инструмент не поддерживается.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="tool_not_allowed",
+                                error_message="Изменяющий инструмент не поддерживается.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
                     try:
@@ -301,34 +357,32 @@ class AgentRunner:
                             args=validated,
                         )
                     except StorageError:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="storage_error",
-                                    error_message="Ошибка хранилища.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="storage_error",
+                                error_message="Ошибка хранилища.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
                     except Exception:
-                        processed.append(
-                            (
-                                prepared,
-                                ToolOutcome(
-                                    ok=False,
-                                    arguments=prepared.arguments,
-                                    error_code="tool_execution_error",
-                                    error_message="Ошибка выполнения инструмента.",
-                                ),
-                                None,
-                            )
+                        add_processed(
+                            prepared,
+                            ToolOutcome(
+                                ok=False,
+                                arguments=prepared.arguments,
+                                error_code="tool_execution_error",
+                                error_message="Ошибка выполнения инструмента.",
+                            ),
+                            None,
+                            call_started,
                         )
                         continue
-                    processed.append((prepared, None, pending_view))
+                    add_processed(prepared, None, pending_view, call_started)
                     break
 
                 if processed:

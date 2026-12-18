@@ -16,9 +16,16 @@ from ..ai.base import (
     ToolCallRequest,
 )
 from ..config import Settings
+from ..monitoring.service import TelemetryContext, TelemetryService
 from ..schemas import AgentHistoryMessage
 from ..storage import SQLiteStorage, StorageError
-from .confirmations import ConfirmationResolution, PendingActionService
+from .confirmations import (
+    ConfirmationAlreadyUsedError,
+    ConfirmationExpiredError,
+    ConfirmationNotFoundError,
+    ConfirmationResolution,
+    PendingActionService,
+)
 from .loop import AgentRunOutcome, AgentRunner, AgentStatus, AgentToolTrace
 from .types import PendingActionView, ToolContext
 
@@ -158,12 +165,14 @@ class AgentService:
         storage: SQLiteStorage,
         pending_service: PendingActionService,
         settings: Settings,
+        telemetry: TelemetryService | None = None,
         clock: Any = time.time,
     ) -> None:
         self._runner = runner
         self._storage = storage
         self._pending_service = pending_service
         self._settings = settings
+        self._telemetry = telemetry
         self._clock = clock
 
     async def chat(
@@ -173,6 +182,7 @@ class AgentService:
         history: Sequence[AgentHistoryMessage] = (),
         client_id: str | None = None,
         conversation_id: str | None = None,
+        telemetry_context: TelemetryContext | None = None,
     ) -> AgentTurnResult:
         if conversation_id is not None and client_id is None:
             raise ValueError("client_id обязателен при передаче conversation_id")
@@ -213,7 +223,11 @@ class AgentService:
             conversation_id=resolved_conversation_id if persist_conversation else None,
             pending_service=self._pending_service,
         )
-        outcome = await self._runner.run_messages(messages, context=context)
+        outcome = await self._runner.run_messages(
+            messages,
+            context=context,
+            telemetry_context=telemetry_context,
+        )
 
         if persist_conversation and resolved_client_id and resolved_conversation_id:
             self._storage.save_conversation_messages(
@@ -237,13 +251,78 @@ class AgentService:
         client_id: str,
         approved: bool,
         conversation_id: str | None = None,
+        telemetry_context: TelemetryContext | None = None,
     ) -> AgentTurnResult:
-        resolution = self._pending_service.confirm(
-            confirmation_id=confirmation_id,
-            client_id=client_id,
-            approved=approved,
-            conversation_id=conversation_id,
+        operation = (
+            telemetry_context.operation
+            if telemetry_context is not None
+            else "agent_confirm"
         )
+        started = time.perf_counter()
+        try:
+            resolution = self._pending_service.confirm(
+                confirmation_id=confirmation_id,
+                client_id=client_id,
+                approved=approved,
+                conversation_id=conversation_id,
+            )
+        except ConfirmationNotFoundError as exc:
+            if self._telemetry is not None:
+                self._telemetry.record_error(
+                    telemetry_context,
+                    stage="confirmation",
+                    error_type="confirmation_not_found",
+                    operation=operation,
+                )
+            raise
+        except ConfirmationExpiredError as exc:
+            if self._telemetry is not None:
+                self._telemetry.record_error(
+                    telemetry_context,
+                    stage="confirmation",
+                    error_type="confirmation_expired",
+                    operation=operation,
+                )
+            raise
+        except ConfirmationAlreadyUsedError as exc:
+            if self._telemetry is not None:
+                self._telemetry.record_error(
+                    telemetry_context,
+                    stage="confirmation",
+                    error_type="confirmation_already_used",
+                    operation=operation,
+                )
+            raise
+        except StorageError as exc:
+            duration = time.perf_counter() - started
+            if self._telemetry is not None:
+                self._telemetry.record_tool_call(
+                    telemetry_context,
+                    tool="save_translation",
+                    status="error",
+                    duration_seconds=duration,
+                    error_code="storage_error",
+                    error_stage="tool_execution",
+                )
+                self._telemetry.record_error(
+                    telemetry_context,
+                    stage="storage",
+                    error_type="storage_error",
+                    operation=operation,
+                )
+            raise exc
+        confirm_duration = time.perf_counter() - started
+        if (
+            resolution.decision == "approved"
+            and self._telemetry is not None
+            and telemetry_context is not None
+        ):
+            self._telemetry.record_tool_call(
+                telemetry_context,
+                tool="save_translation",
+                status="ok",
+                duration_seconds=confirm_duration,
+            )
         conversation = self._storage.get_conversation(
             resolution.conversation_id,
             resolution.client_id,
@@ -315,7 +394,11 @@ class AgentService:
             else "Действие отклонено"
         )
         try:
-            outcome = await self._runner.run_messages(messages, context=context)
+            outcome = await self._runner.run_messages(
+                messages,
+                context=context,
+                telemetry_context=telemetry_context,
+            )
         except AINotConfiguredError as exc:
             raise AgentContinuationError(
                 f"{action_label}, но продолжить диалог не удалось: {exc}",

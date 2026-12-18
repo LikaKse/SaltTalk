@@ -16,4 +16,4 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 docker compose -f "$ROOT_DIR/docker-compose.yml" down --remove-orphans
-echo "SaltTalk остановлен."
+echo "SaltTalk остановлен. Named volumes (SQLite, Prometheus, Grafana) сохранены."
