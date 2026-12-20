@@ -1,7 +1,4 @@
 import anonymousCatArt from './assets/mascot/salttalk-mascot.png';
-import failureArt from './assets/mascot/failure.svg';
-import successArt from './assets/mascot/success.svg';
-import thinkingArt from './assets/mascot/thinking.svg';
 
 export type MascotState = 'default' | 'thinking' | 'success' | 'failure' | 'battle';
 
@@ -14,14 +11,6 @@ interface MascotProps {
   className?: string;
 }
 
-const MASCOT_ART: Record<MascotState, string> = {
-  default: anonymousCatArt,
-  thinking: thinkingArt,
-  success: successArt,
-  failure: failureArt,
-  battle: anonymousCatArt,
-};
-
 const STATE_BADGE: Record<MascotState, string> = {
   default: '>_',
   thinking: '?',
@@ -32,18 +21,16 @@ const STATE_BADGE: Record<MascotState, string> = {
 
 const MASCOT_ALT: Record<MascotState, string> = {
   default: 'Кот Анонимус в белой маске и худи за ноутбуком',
-  thinking: 'Кот Анонимус задумался над расшифровкой секретного послания',
-  success: 'Кот Анонимус радуется победе',
-  failure: 'Кот Анонимус забавно реагирует на ошибку',
+  thinking: 'Кот Анонимус в белой маске: обдумывание ответа',
+  success: 'Кот Анонимус в белой маске: победа',
+  failure: 'Кот Анонимус в белой маске: ошибка',
   battle: 'Кот Анонимус в белой маске готовится к дуэли за ноутбуком',
 };
 
 /**
  * Кот Анонимус — главный маскот SaltTalk: Secret Network.
  *
- * Набор состояний лежит в `assets/mascot/`:
- * Основной образ и арена используют новый PNG; особые реакции сохраняют
- * отдельные локальные иллюстрации.
+ * Во всех состояниях сохраняем один образ. Реакции передают значки и анимация.
  */
 export function Mascot({
   size = 'md',
@@ -60,7 +47,7 @@ export function Mascot({
       <div className="mascot-stage">
         <img
           className="mascot-image"
-          src={MASCOT_ART[state]}
+          src={anonymousCatArt}
           alt={MASCOT_ALT[state]}
           draggable={false}
         />

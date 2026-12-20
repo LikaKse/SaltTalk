@@ -8,25 +8,19 @@ interface MascotProps {
   state?: MascotState;
 }
 
-const MASCOT_ART: Record<MascotState, ImageSourcePropType> = {
-  default: require('../assets/mascot/default.png'),
-  thinking: require('../assets/mascot/thinking.png'),
-  success: require('../assets/mascot/success.png'),
-  failure: require('../assets/mascot/failure.png'),
-  battle: require('../assets/mascot/battle.png'),
-};
+const ANONYMOUS_CAT_ART: ImageSourcePropType = require('../assets/mascot/salttalk-mascot.png');
 
 const MASCOT_LABEL: Record<MascotState, string> = {
-  default: 'Кот Анонимус приветствует нового агента',
-  thinking: 'Кот Анонимус думает над расшифровкой',
-  success: 'Кот Анонимус радуется победе',
-  failure: 'Кот Анонимус забавно реагирует на ошибку',
-  battle: 'Кот Анонимус в боевом настрое перед дуэлью',
+  default: 'Кот Анонимус в белой маске и худи за ноутбуком',
+  thinking: 'Кот Анонимус в белой маске: обдумывание ответа',
+  success: 'Кот Анонимус в белой маске: победа',
+  failure: 'Кот Анонимус в белой маске: ошибка',
+  battle: 'Кот Анонимус в белой маске готовится к дуэли за ноутбуком',
 };
 
 /**
  * Кот Анонимус — главный маскот SaltTalk: Secret Network.
- * Локальные прозрачные PNG-ассеты лежат в `mobile/assets/mascot/`.
+ * Единый локальный PNG для всех экранов и состояний.
  */
 export function Mascot({ size = 44, state = 'default' }: MascotProps) {
   return (
@@ -34,7 +28,7 @@ export function Mascot({ size = 44, state = 'default' }: MascotProps) {
       accessible
       accessibilityRole="image"
       accessibilityLabel={MASCOT_LABEL[state]}
-      source={MASCOT_ART[state]}
+      source={ANONYMOUS_CAT_ART}
       resizeMode="contain"
       style={{ width: size, height: size }}
     />

@@ -378,26 +378,52 @@ export function App() {
   }
 
   return (
-    <div className="app">
-      <div className="playground-backdrop" aria-hidden="true">
-        <span className="pixel pixel-teal" />
-        <span className="pixel pixel-yellow" />
-        <span className="pixel pixel-coral" />
-        <span className="pixel pixel-lavender" />
-        <span className="pixel pixel-sky" />
+    <div className="arena-shell lab-shell">
+      <div className="arena-backdrop" aria-hidden="true">
+        <div className="arena-grid-lines" />
+        <div className="arena-scanlines" />
+        <span className="arena-orb arena-orb-violet" />
+        <span className="arena-orb arena-orb-cyan" />
       </div>
 
-      <header className="topbar">
-        <div className="topbar-main">
-          <a className="brand" href="#translator" aria-label="SaltTalk — к переводчику">
-            <span className="brand-mascot">
+      <header className="arena-header">
+        <div className="arena-topline">
+          <a className="arena-brand lab-brand" href="#translator" aria-label="SaltTalk — к переводчику">
+            <span className="arena-brand-mascot">
               <Mascot size="sm" />
             </span>
-            <span className="brand-copy">
-              <span className="brand-name">SaltTalk</span>
-              <span className="brand-subtitle">Секретная сеть</span>
+            <span className="arena-brand-copy">
+              <span className="arena-brand-name">SALTTALK</span>
+              <span className="arena-brand-sub">СЕКРЕТНАЯ СЕТЬ</span>
             </span>
           </a>
+
+          <nav className="arena-nav lab-nav" aria-label="Разделы SaltTalk">
+            <a
+              className={cx('arena-nav-btn', window.location.hash !== '#agent' && 'is-active')}
+              href="#translator"
+              aria-current={window.location.hash !== '#agent' ? 'location' : undefined}
+            >
+              <span className="arena-nav-code" aria-hidden="true">01</span>
+              Переводчик
+            </a>
+            <a
+              className={cx('arena-nav-btn', window.location.hash === '#agent' && 'is-active')}
+              href="#agent"
+              aria-current={window.location.hash === '#agent' ? 'location' : undefined}
+            >
+              <span className="arena-nav-code" aria-hidden="true">02</span>
+              AI-помощник
+            </a>
+            <button type="button" className="arena-nav-btn" onClick={openArena}>
+              <span className="arena-nav-code" aria-hidden="true">03</span>
+              Хакерская арена
+            </button>
+            <button type="button" className="arena-nav-btn" onClick={openAcademy}>
+              <span className="arena-nav-code" aria-hidden="true">04</span>
+              Академия
+            </button>
+          </nav>
 
           <div
             className={cx('status-pill', `status-${serviceStatus.tone}`)}
@@ -409,73 +435,22 @@ export function App() {
           </div>
         </div>
 
-        <div className="topbar-console">
-          <nav className="topnav" aria-label="Разделы SaltTalk">
-            <a className="nav-chip nav-chip-teal" href="#translator">
-              <span className="nav-cmd" aria-hidden="true">
-                01
-              </span>
-              Переводчик
-            </a>
-            <a className="nav-chip nav-chip-lavender" href="#agent">
-              <span className="nav-cmd" aria-hidden="true">
-                02
-              </span>
-              AI-помощник
-            </a>
-            <button
-              type="button"
-              className="nav-chip nav-chip-arena"
-              onClick={openArena}
-            >
-              <span className="nav-cmd" aria-hidden="true">
-                03
-              </span>
-              Хакерская арена
-            </button>
-            <button
-              type="button"
-              className="nav-chip nav-chip-arena"
-              onClick={openAcademy}
-            >
-              <span className="nav-cmd" aria-hidden="true">
-                04
-              </span>
-              Академия
-            </button>
-          </nav>
-          <span className="console-decor" aria-hidden="true">
-            salt@lab:~$ <span className="console-cursor">▌</span>
-          </span>
-        </div>
-
-        <section className="hero hacker-hero" aria-label="Приветствие">
-          <div className="hero-copy">
-            <p className="hero-kicker">
-              <span aria-hidden="true">🛰</span> Секретная сеть
+        <section className="arena-hero lab-hero" aria-labelledby="lab-title">
+          <div className="arena-hero-copy">
+            <p className="arena-kicker">// СЕКРЕТНАЯ СЕТЬ · ЛАБОРАТОРИЯ 01</p>
+            <h1 id="lab-title" className="arena-title" data-text="ЛАБОРАТОРИЯ СЛОВ">ЛАБОРАТОРИЯ СЛОВ</h1>
+            <p className="lab-lead">Превращай обычные фразы в солёные и расшифровывай их обратно.</p>
+            <p className="lab-rule">
+              После каждой гласной добавь «с» и ту же гласную. Остальные символы не меняются.
             </p>
-            <h2>Привет, юный хакер! 👾</h2>
-            <p className="hero-lead">Готов взломать скучные слова?</p>
-            <p className="hero-text">
-              После каждой гласной добавляется «с» и та же гласная. Согласные, пробелы,
-              знаки, цифры и эмодзи остаются на месте.
-            </p>
-            <div className="hero-hint">
+            <div className="lab-example">
               <code>мама → масамаса</code>
-              <span className="hero-hint-note">попробуй примеры ниже</span>
+              <span>попробуй свой пример ниже</span>
             </div>
           </div>
-          <div className="hero-console" aria-hidden="true">
-            <div className="console-dots">
-              <span />
-              <span />
-              <span />
-            </div>
-            <p>
-              <span className="console-prompt">salt@lab:~$</span> запустить взлом слов
-              <span className="console-cursor">▌</span>
-            </p>
-            <p className="console-output">&gt; Кот Анонимус на связи</p>
+          <div className="lab-hero-mascot">
+            <Mascot size="xl" />
+            <span className="lab-mascot-caption"><i aria-hidden="true" /> Кот Анонимус на связи</span>
           </div>
         </section>
       </header>
@@ -766,8 +741,8 @@ export function App() {
         )}
       </main>
 
-      <footer className="footer">
-        <span className="footer-brand">🧂 SaltTalk · Секретная сеть</span>
+      <footer className="arena-footer lab-footer">
+        <span>SALTTALK · СЕКРЕТНАЯ СЕТЬ</span>
         <span>Кот Анонимус на связи · экспериментируй со словами</span>
       </footer>
 
