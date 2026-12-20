@@ -19,3 +19,12 @@ export class SaltTalkApiError extends Error {
     return null;
   }
 }
+
+/** Запрос отменён пользователем через AbortSignal; это не сетевая и не HTTP-ошибка. */
+export class SaltTalkAbortError extends Error {
+  constructor(message = 'Запрос отменён.') {
+    super(message);
+    this.name = 'AbortError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}

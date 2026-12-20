@@ -161,3 +161,84 @@ test('wraps network failures and timeouts with readable messages', async () => {
 test('requires a non-empty baseUrl', () => {
   assert.throws(() => createSaltTalkClient({ baseUrl: '   ', fetch: async () => jsonResponse({}) }));
 });
+
+test('adds academy credential header only for academy requests and supports clearing it', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    return jsonResponse({});
+  };
+  const client = createSaltTalkClient({ baseUrl: 'http://api.test:8000', fetch: fakeFetch });
+
+  await client.academyProfile('agent-1');
+  assert.equal(calls[0].init.headers['X-Academy-Credential'], undefined);
+
+  const marker = 'TEST_CREDENTIAL_MARKER_9f2a';
+  client.setAcademyCredential(marker);
+  await client.academyProfile('agent-1');
+  await client.academyUpdateOnboarding({
+    client_id: 'agent-1',
+    action: 'training',
+    step: 7,
+    answer: 'косот',
+  });
+  await client.academyPvpTicket({ client_id: 'agent-1' });
+  await client.academyLeaderboard('agent-1');
+  assert.equal(calls[1].init.headers['X-Academy-Credential'], marker);
+  assert.equal(calls[2].init.headers['X-Academy-Credential'], marker);
+  assert.equal(calls[3].init.headers['X-Academy-Credential'], marker);
+  assert.equal(calls[4].init.headers['X-Academy-Credential'], marker);
+  assert.equal(calls[3].url, 'http://api.test:8000/api/academy/pvp/ticket');
+  assert.equal(calls[3].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[3].init.body), { client_id: 'agent-1' });
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    client_id: 'agent-1',
+    action: 'training',
+    step: 7,
+    answer: 'косот',
+  });
+
+  await client.health();
+  assert.equal(calls[5].init.headers['X-Academy-Credential'], undefined);
+
+  client.setAcademyCredential(null);
+  await client.academyProfile('agent-1');
+  assert.equal(calls[6].init.headers['X-Academy-Credential'], undefined);
+});
+
+test('registers anonymous agent and uses shared bot match lifecycle routes', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    return jsonResponse({});
+  };
+  const client = createSaltTalkClient({ baseUrl: 'http://api.test:8000', fetch: fakeFetch });
+
+  await client.academyRegister();
+  await client.academyRegister('custom-agent');
+  assert.equal(calls[0].url, 'http://api.test:8000/api/academy/agents');
+  assert.deepEqual(JSON.parse(calls[0].init.body), {});
+  assert.deepEqual(JSON.parse(calls[1].init.body), { client_id: 'custom-agent' });
+
+  await client.academyCreateBotMatch({
+    client_id: 'agent-1',
+    mode: 'mixed',
+    difficulty: 'normal',
+  });
+  await client.academyGetBotMatch('bot-1', 'agent-1');
+  await client.academyAnswerBotMatch('bot-1', {
+    client_id: 'agent-1',
+    round_index: 0,
+    answer: 'opt-0',
+  });
+  await client.academyNextBotRound('bot-1', { client_id: 'agent-1' });
+  assert.deepEqual(
+    calls.slice(2).map((call) => [call.url, call.init.method]),
+    [
+      ['http://api.test:8000/api/academy/arena/matches', 'POST'],
+      ['http://api.test:8000/api/academy/arena/matches/bot-1?client_id=agent-1', 'GET'],
+      ['http://api.test:8000/api/academy/arena/matches/bot-1/answer', 'POST'],
+      ['http://api.test:8000/api/academy/arena/matches/bot-1/next', 'POST'],
+    ],
+  );
+});

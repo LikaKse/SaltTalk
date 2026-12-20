@@ -14,7 +14,7 @@ import type {
 } from '@salttalk/contracts';
 
 import type { SaltTalkClient } from './index.js';
-import { SaltTalkApiError } from './errors.js';
+import { SaltTalkAbortError, SaltTalkApiError } from './errors.js';
 
 export const AGENT_STORAGE_KEYS = {
   clientId: 'salttalk.agent.client_id',
@@ -66,6 +66,8 @@ export interface AgentSessionState {
   confirming: boolean;
   confirmingDecision: 'approve' | 'reject' | null;
   error: AgentSessionError | null;
+  /** Неошибочное информационное уведомление, например «Генерация остановлена». */
+  notice: string | null;
 }
 
 export interface AgentSession {
@@ -73,6 +75,7 @@ export interface AgentSession {
   subscribe(listener: () => void): () => void;
   hydrate(): Promise<void>;
   sendMessage(message: string): Promise<AgentChatResponse | null>;
+  cancelRequest(): boolean;
   confirmPending(approved: boolean): Promise<AgentConfirmResponse | null>;
   startNewConversation(): Promise<void>;
   refreshPendingExpiry(): boolean;
@@ -80,9 +83,20 @@ export interface AgentSession {
   dispose(): void;
 }
 
+export interface AgentIdentity {
+  clientId: string;
+  credential?: string | null;
+}
+
 export interface AgentSessionOptions {
-  client: Pick<SaltTalkClient, 'agentChat' | 'agentConfirm'>;
+  client: Pick<SaltTalkClient, 'agentChat' | 'agentConfirm'> &
+    Partial<Pick<SaltTalkClient, 'setAcademyCredential'>>;
   storage: AgentStorage;
+  /**
+   * AUD-07: единая анонимная идентификация Academy. Если задана, сессия
+   * использует подтверждённый client_id и credential вместо отдельного UUID.
+   */
+  identityProvider?: () => Promise<AgentIdentity>;
   now?: () => number;
   createId?: () => string;
   maxTranscriptEntries?: number;
@@ -384,9 +398,17 @@ function normalizeAgentError(error: unknown): AgentSessionError {
   };
 }
 
+interface ActiveSend {
+  id: number;
+  controller: AbortController | null;
+  cancelled: boolean;
+}
+
 class SaltTalkAgentSession implements AgentSession {
-  private readonly _client: Pick<SaltTalkClient, 'agentChat' | 'agentConfirm'>;
+  private readonly _client: Pick<SaltTalkClient, 'agentChat' | 'agentConfirm'> &
+    Partial<Pick<SaltTalkClient, 'setAcademyCredential'>>;
   private readonly _storage: AgentStorage;
+  private readonly _identityProvider?: () => Promise<AgentIdentity>;
   private readonly _now: () => number;
   private readonly _createId: () => string;
   private readonly _maxTranscriptEntries: number;
@@ -394,10 +416,13 @@ class SaltTalkAgentSession implements AgentSession {
   private _state: AgentSessionState;
   private _hydratePromise: Promise<void> | null = null;
   private _expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private _activeSend: ActiveSend | null = null;
+  private _sendCounter = 0;
 
   constructor(options: AgentSessionOptions) {
     this._client = options.client;
     this._storage = options.storage;
+    this._identityProvider = options.identityProvider;
     this._now = options.now ?? Date.now;
     this._createId = options.createId ?? generateUuid;
     this._maxTranscriptEntries = Math.max(
@@ -415,6 +440,7 @@ class SaltTalkAgentSession implements AgentSession {
       confirming: false,
       confirmingDecision: null,
       error: null,
+      notice: null,
     };
   }
 
@@ -436,8 +462,23 @@ class SaltTalkAgentSession implements AgentSession {
 
   private async _hydrate(): Promise<void> {
     const storedClientId = await readStorage(this._storage, AGENT_STORAGE_KEYS.clientId);
-    const clientId = isValidId(storedClientId) ? storedClientId : this._createId();
-    if (clientId !== storedClientId) {
+    let clientId = isValidId(storedClientId) ? storedClientId : this._createId();
+    let resetPrivateState = false;
+    if (this._identityProvider) {
+      const identity = await this._identityProvider();
+      if (!identity || !isValidId(identity.clientId)) {
+        throw new Error('Не удалось подтвердить анонимную идентификацию Academy.');
+      }
+      clientId = identity.clientId;
+      if (identity.credential) {
+        this._client.setAcademyCredential?.(identity.credential);
+      }
+      // Не присваиваем старую локальную историю/подтверждения новому client_id.
+      if (storedClientId !== null && storedClientId !== clientId) {
+        resetPrivateState = true;
+      }
+    }
+    if (clientId !== storedClientId || resetPrivateState) {
       await writeStorage(this._storage, AGENT_STORAGE_KEYS.clientId, clientId);
     }
 
@@ -445,7 +486,7 @@ class SaltTalkAgentSession implements AgentSession {
       this._storage,
       AGENT_STORAGE_KEYS.conversationId,
     );
-    const conversationId = isValidId(storedConversationId) ? storedConversationId : null;
+    let conversationId = isValidId(storedConversationId) ? storedConversationId : null;
     if (storedConversationId !== null && conversationId === null) {
       await writeStorage(this._storage, AGENT_STORAGE_KEYS.conversationId, null);
     }
@@ -465,10 +506,20 @@ class SaltTalkAgentSession implements AgentSession {
         await writeStorage(this._storage, AGENT_STORAGE_KEYS.pendingConfirmation, null);
       }
     }
-    const pendingExpired = pending ? isPendingExpired(pending, this._now()) : false;
 
     const rawTranscript = await readStorage(this._storage, AGENT_STORAGE_KEYS.transcript);
-    const messages = parseTranscript(rawTranscript, this._maxTranscriptEntries);
+    let messages = parseTranscript(rawTranscript, this._maxTranscriptEntries);
+    if (resetPrivateState) {
+      conversationId = null;
+      pending = null;
+      messages = [];
+      await Promise.all([
+        writeStorage(this._storage, AGENT_STORAGE_KEYS.conversationId, null),
+        writeStorage(this._storage, AGENT_STORAGE_KEYS.pendingConfirmation, null),
+        writeStorage(this._storage, AGENT_STORAGE_KEYS.transcript, null),
+      ]);
+    }
+    const pendingExpired = pending ? isPendingExpired(pending, this._now()) : false;
 
     this._update({
       hydrated: true,
@@ -482,90 +533,170 @@ class SaltTalkAgentSession implements AgentSession {
   }
 
   async sendMessage(message: string): Promise<AgentChatResponse | null> {
-    await this.hydrate();
-    const cleaned = message.trim();
-    if (!cleaned) {
-      this._update({
-        error: {
-          kind: 'client',
-          message: 'Введите сообщение агенту.',
-          status: null,
-          body: null,
-          detail: null,
-        },
-      });
-      return null;
-    }
     if (this._state.sending || this._state.confirming) {
       return null;
     }
-    if (this._state.pendingConfirmation) {
-      const expired = isPendingExpired(this._state.pendingConfirmation, this._now());
-      this._update({
-        pendingExpired: expired || this._state.pendingExpired,
-        error: {
-          kind: 'client',
-          message: expired || this._state.pendingExpired
-            ? 'Срок действия подтверждения истёк. Начните новый диалог.'
-            : 'Сначала подтвердите или отклоните действие.',
-          status: null,
-          body: null,
-          detail: null,
-        },
-      });
+    if (this._activeSend && !this._activeSend.cancelled) {
       return null;
     }
-
-    const userEntry: AgentUiUserMessage = {
-      id: this._createId(),
-      kind: 'user',
-      text: cleaned,
-      createdAt: this._isoNow(),
+    const send: ActiveSend = {
+      id: ++this._sendCounter,
+      controller: null,
+      cancelled: false,
     };
-    this._update({
-      sending: true,
-      error: null,
-      messages: this._appendMessage(userEntry),
-    });
-    await this._persistAll();
-
+    this._activeSend = send;
     try {
-      const request: AgentChatRequest = {
-        message: cleaned,
-        client_id: this._state.clientId,
-      };
-      if (this._state.conversationId) {
-        request.conversation_id = this._state.conversationId;
+      await this.hydrate();
+      const cleaned = message.trim();
+      if (!cleaned) {
+        this._update({
+          error: {
+            kind: 'client',
+            message: 'Введите сообщение агенту.',
+            status: null,
+            body: null,
+            detail: null,
+          },
+        });
+        return null;
       }
-      const response = await this._client.agentChat(request);
-      const assistantEntry: AgentUiAssistantMessage = {
+      if (this._state.sending || this._state.confirming) {
+        return null;
+      }
+      if (this._state.pendingConfirmation) {
+        const expired = isPendingExpired(this._state.pendingConfirmation, this._now());
+        this._update({
+          pendingExpired: expired || this._state.pendingExpired,
+          error: {
+            kind: 'client',
+            message: expired || this._state.pendingExpired
+              ? 'Срок действия подтверждения истёк. Начните новый диалог.'
+              : 'Сначала подтвердите или отклоните действие.',
+            status: null,
+            body: null,
+            detail: null,
+          },
+        });
+        return null;
+      }
+
+      const userEntry: AgentUiUserMessage = {
         id: this._createId(),
-        kind: 'assistant',
-        response,
+        kind: 'user',
+        text: cleaned,
         createdAt: this._isoNow(),
       };
-      const conversationId = response.conversation_id ?? this._state.conversationId;
-      const pending = response.pending_confirmation;
-      const pendingExpired = pending ? isPendingExpired(pending, this._now()) : false;
+      if (send.cancelled) {
+        if (this._activeSend === send) {
+          this._update({
+            sending: false,
+            error: null,
+            notice: 'Генерация остановлена',
+            messages: this._appendMessage(userEntry),
+          });
+          await this._persistAll();
+        }
+        return null;
+      }
+
+      const controller = new AbortController();
+      send.controller = controller;
       this._update({
-        sending: false,
-        conversationId,
-        pendingConfirmation: pending,
-        pendingExpired,
-        messages: this._appendMessage(assistantEntry),
+        sending: true,
         error: null,
+        notice: null,
+        messages: this._appendMessage(userEntry),
       });
       await this._persistAll();
-      this._scheduleExpiry();
-      return response;
-    } catch (error) {
-      const sessionError = normalizeAgentError(error);
+      if (send.cancelled || controller.signal.aborted) {
+        return null;
+      }
+
+      try {
+        const request: AgentChatRequest = {
+          message: cleaned,
+          client_id: this._state.clientId,
+        };
+        if (this._state.conversationId) {
+          request.conversation_id = this._state.conversationId;
+        }
+        const response = await this._client.agentChat(request, {
+          signal: controller.signal,
+        });
+        if (
+          send.cancelled ||
+          controller.signal.aborted ||
+          this._activeSend !== send
+        ) {
+          // Поздний ответ отменённого/заменённого запроса не попадает в чат.
+          return null;
+        }
+        const assistantEntry: AgentUiAssistantMessage = {
+          id: this._createId(),
+          kind: 'assistant',
+          response,
+          createdAt: this._isoNow(),
+        };
+        const conversationId = response.conversation_id ?? this._state.conversationId;
+        const pending = response.pending_confirmation;
+        const pendingExpired = pending ? isPendingExpired(pending, this._now()) : false;
+        this._activeSend = null;
+        this._update({
+          sending: false,
+          conversationId,
+          pendingConfirmation: pending,
+          pendingExpired,
+          messages: this._appendMessage(assistantEntry),
+          error: null,
+          notice: null,
+        });
+        await this._persistAll();
+        this._scheduleExpiry();
+        return response;
+      } catch (error) {
+        if (
+          send.cancelled ||
+          controller.signal.aborted ||
+          (error instanceof SaltTalkAbortError) ||
+          this._activeSend !== send
+        ) {
+          return null;
+        }
+        this._activeSend = null;
+        const sessionError = normalizeAgentError(error);
+        this._update({
+          sending: false,
+          error: sessionError,
+          notice: null,
+        });
+        return null;
+      }
+    } finally {
+      if (this._activeSend === send) {
+        this._activeSend = null;
+      }
+    }
+  }
+
+  cancelRequest(): boolean {
+    const send = this._activeSend;
+    if (this._state.sending && send) {
+      send.cancelled = true;
+      send.controller?.abort();
+      this._activeSend = null;
       this._update({
         sending: false,
-        error: sessionError,
+        error: null,
+        notice: 'Генерация остановлена',
       });
-      return null;
+      return true;
     }
+    if (send && !send.cancelled && !this._state.sending && !this._state.confirming) {
+      // Отмена до старта HTTP-запроса (например, пока hydrate ещё выполнялся).
+      send.cancelled = true;
+      return true;
+    }
+    return false;
   }
 
   async confirmPending(approved: boolean): Promise<AgentConfirmResponse | null> {
@@ -660,6 +791,9 @@ class SaltTalkAgentSession implements AgentSession {
     if (this._state.sending || this._state.confirming) {
       return;
     }
+    if (this._activeSend?.cancelled) {
+      this._activeSend = null;
+    }
     this._clearExpiryTimer();
     this._update({
       conversationId: null,
@@ -667,6 +801,7 @@ class SaltTalkAgentSession implements AgentSession {
       pendingExpired: false,
       messages: [],
       error: null,
+      notice: null,
     });
     await this._persistAll();
   }
@@ -681,12 +816,18 @@ class SaltTalkAgentSession implements AgentSession {
   }
 
   clearError(): void {
-    if (this._state.error !== null) {
-      this._update({ error: null });
+    if (this._state.error !== null || this._state.notice !== null) {
+      this._update({ error: null, notice: null });
     }
   }
 
   dispose(): void {
+    const send = this._activeSend;
+    if (send) {
+      send.cancelled = true;
+      send.controller?.abort();
+      this._activeSend = null;
+    }
     this._clearExpiryTimer();
     this._listeners.clear();
   }

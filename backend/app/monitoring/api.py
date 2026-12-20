@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..config import Settings
+from ..config import APP_MODE_ONLINE_DEMO, Settings
 from ..storage import StorageError
 from .alerts import AlertService
 from .periods import TelemetryQueryError
@@ -29,6 +29,12 @@ def require_monitoring_access(request: Request) -> None:
     settings: Settings = request.app.state.settings
     token = settings.monitoring_api_token
     if not token:
+        if settings.mode == APP_MODE_ONLINE_DEMO:
+            raise HTTPException(
+                status_code=401,
+                detail="Monitoring token required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return
     authorization = request.headers.get("authorization", "")
     supplied = ""

@@ -1,0 +1,18 @@
+# Override для закрытой ONLINE_DEMO-демонстрации с HTTPS/WSS.
+# Использование: docker compose --env-file deploy/online-demo.env -f docker-compose.yml -f docker-compose.online-demo.yml up -d
+# Сертификаты положите в TLS_CERT_DIR (fullchain.pem, privkey.pem); не коммитьте их.
+services:
+  backend:
+    environment:
+      SALTALK_MODE: "${SALTALK_MODE:-online_demo}"
+      REQUIRE_HTTPS: "${REQUIRE_HTTPS:-true}"
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?Set strong GRAFANA_ADMIN_PASSWORD for ONLINE_DEMO}"
+  nginx:
+    ports:
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8080}:80"
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./deploy/nginx/online-demo.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_DIR:-./deploy/certs}:/etc/nginx/certs:ro

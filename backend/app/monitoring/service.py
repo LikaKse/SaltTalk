@@ -52,6 +52,7 @@ SAFE_STATUSES = frozenset(
         "tool_call_limit",
         "model_turn_limit",
         "deadline_exceeded",
+        "cancelled",
         "error",
     }
 )
@@ -85,6 +86,7 @@ SAFE_ERROR_TYPES = frozenset(
         "budget_exceeded",
         "queue_full",
         "queue_timeout",
+        "request_cancelled",
         "unexpected_error",
     }
 )
@@ -206,6 +208,8 @@ def classify_http_error(status_code: int, detail: str) -> tuple[str, str]:
         return "model_call", "provider_error"
     if status_code == 504:
         return "model_call", "provider_timeout"
+    if status_code == 499:
+        return "http", "request_cancelled"
     return "http", "unexpected_error"
 
 
@@ -324,6 +328,33 @@ class TelemetryService:
         try:
             self._limits.release_budget_reservation(
                 reservation_id,
+                now=float(self._clock()),
+            )
+        except Exception:
+            pass
+
+    def settle_cancelled_budget_reservation(self, reservation_id: str | None) -> bool:
+        """Консервативно закрывает резерв отменённого внешнего вызова."""
+        if self._limits is None or not reservation_id:
+            return False
+        try:
+            return bool(
+                self._limits.settle_cancelled_reservation(
+                    reservation_id,
+                    now=float(self._clock()),
+                )
+            )
+        except Exception:
+            return False
+
+    def record_cancelled_unknown_cost(self) -> None:
+        """Фиксирует неизвестную стоимость отменённого вызова без резерва."""
+        if self._limits is None:
+            return
+        try:
+            self._limits.record_model_cost(
+                None,
+                None,
                 now=float(self._clock()),
             )
         except Exception:
@@ -662,7 +693,7 @@ class TelemetryService:
         retry_outcome: str | None = None
         if retry_count > 0:
             retry_outcome = "success" if status_label != "error" else "failure"
-        if status_label == "error":
+        if status_label in {"error", "cancelled"}:
             final_stage = safe_stage(error_stage or context.last_error_stage or "unknown")
             final_type = safe_error_type(error_type or context.last_error_type)
         else:

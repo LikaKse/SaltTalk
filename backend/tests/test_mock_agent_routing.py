@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.main import create_app
 from app.salt import encode_salty
+from conftest import AuthAutoTestClient
 
 TECHNICAL_CHAT_MARKERS = (
     "mock",
@@ -30,7 +31,7 @@ def make_client(tmp_path: Path) -> TestClient:
         cache_enabled=False,
         user_rate_limit_requests=0,
     )
-    return TestClient(create_app(settings=settings))
+    return AuthAutoTestClient(create_app(settings=settings))
 
 
 def assert_human_message(message: str) -> None:

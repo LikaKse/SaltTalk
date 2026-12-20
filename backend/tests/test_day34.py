@@ -42,6 +42,7 @@ from app.reliability import (
     normalize_request_text,
 )
 from app.storage import Database
+from conftest import AuthAutoTestClient
 
 
 class CountingProvider(ToolCallingProvider):
@@ -109,7 +110,7 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 
 def make_client(tmp_path: Path, *, provider: ToolCallingProvider | None = None, **overrides: Any):
-    return TestClient(
+    return AuthAutoTestClient(
         create_app(
             settings=make_settings(tmp_path, **overrides),
             agent_provider=provider,
@@ -978,7 +979,7 @@ def test_day34_migration_preserves_day33_sqlite_data(tmp_path: Path) -> None:
     database = Database(str(db_path))
     # Миграция применяется лениво при первом обращении.
     with database.connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] >= 3
         assert connection.execute("SELECT COUNT(*) FROM translations").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM telemetry_requests").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM telemetry_reports").fetchone()[0] == 1

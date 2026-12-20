@@ -53,6 +53,34 @@ services:
       AI_MAX_CONCURRENCY: "${AI_MAX_CONCURRENCY:-4}"
       AI_QUEUE_MAX_SIZE: "${AI_QUEUE_MAX_SIZE:-16}"
       AI_QUEUE_TIMEOUT_SECONDS: "${AI_QUEUE_TIMEOUT_SECONDS:-5}"
+      ACADEMY_DAILY_REPEAT_XP_LIMIT: "${ACADEMY_DAILY_REPEAT_XP_LIMIT:-50}"
+      ACADEMY_MUTATION_RATE_LIMIT_REQUESTS: "${ACADEMY_MUTATION_RATE_LIMIT_REQUESTS:-120}"
+      ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS: "${ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      ACADEMY_WS_MAX_MESSAGE_BYTES: "${ACADEMY_WS_MAX_MESSAGE_BYTES:-16384}"
+      SALTALK_MODE: "${SALTALK_MODE:-local}"
+      REQUIRE_HTTPS: "${REQUIRE_HTTPS:-false}"
+      DEMO_ACCESS_CODE: "${DEMO_ACCESS_CODE:-}"
+      GRAFANA_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-172.30.0.2/32}"
+      REGISTRATION_RATE_LIMIT_REQUESTS: "${REGISTRATION_RATE_LIMIT_REQUESTS:-10}"
+      REGISTRATION_RATE_LIMIT_WINDOW_SECONDS: "${REGISTRATION_RATE_LIMIT_WINDOW_SECONDS:-600}"
+      ACADEMY_MAX_PROFILES_TOTAL: "${ACADEMY_MAX_PROFILES_TOTAL:-500}"
+      PUBLIC_RATE_LIMIT_REQUESTS: "${PUBLIC_RATE_LIMIT_REQUESTS:-300}"
+      PUBLIC_RATE_LIMIT_WINDOW_SECONDS: "${PUBLIC_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      AUTH_RATE_LIMIT_REQUESTS: "${AUTH_RATE_LIMIT_REQUESTS:-1200}"
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: "${AUTH_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      PVP_TICKET_RATE_LIMIT_REQUESTS: "${PVP_TICKET_RATE_LIMIT_REQUESTS:-30}"
+      PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS: "${PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      PVP_TICKET_IP_RATE_LIMIT_REQUESTS: "${PVP_TICKET_IP_RATE_LIMIT_REQUESTS:-120}"
+      PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS: "${PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS:-10}"
+      PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS: "${PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      PVP_WS_CONNECT_RATE_LIMIT_REQUESTS: "${PVP_WS_CONNECT_RATE_LIMIT_REQUESTS:-60}"
+      PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS: "${PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      PVP_MAX_ACTIVE_ROOMS: "${PVP_MAX_ACTIVE_ROOMS:-100}"
+      PVP_MAX_TOTAL_CONNECTIONS: "${PVP_MAX_TOTAL_CONNECTIONS:-200}"
+      PVP_MAX_PENDING_CONNECTIONS: "${PVP_MAX_PENDING_CONNECTIONS:-30}"
+      PVP_WAITING_ROOM_TTL_SECONDS: "${PVP_WAITING_ROOM_TTL_SECONDS:-900}"
+      PVP_QUEUE_TTL_SECONDS: "${PVP_QUEUE_TTL_SECONDS:-300}"
     volumes:
       - salttalk-data:/data
     expose:
@@ -80,6 +108,7 @@ services:
       dockerfile: web/Dockerfile
       args:
         VITE_API_URL: "${VITE_API_URL:-}"
+        VITE_DEMO_ACCESS_CODE: "${VITE_DEMO_ACCESS_CODE:-}"
     image: salttalk-web:${IMAGE_TAG:-local}
     restart: unless-stopped
     init: true
@@ -105,8 +134,12 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=15d
       - --web.enable-lifecycle
+    entrypoint: ["/bin/sh", "/etc/prometheus/entrypoint.sh"]
+    environment:
+      MONITORING_API_TOKEN: "${MONITORING_API_TOKEN:-}"
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/entrypoint.sh:/etc/prometheus/entrypoint.sh:ro
       - prometheus-data:/prometheus
     ports:
       - "${MONITORING_BIND:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
@@ -175,7 +208,8 @@ services:
     volumes:
       - ./deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
-      - salttalk
+      salttalk:
+        ipv4_address: 172.30.0.2
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
       interval: 10s
@@ -188,6 +222,13 @@ services:
 networks:
   salttalk:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          # Dynamic containers (backend/web/prometheus/grafana) use upper half;
+          # nginx keeps fixed 172.30.0.2 for TRUSTED_PROXY_CIDRS without collision.
+          ip_range: 172.30.0.128/25
+          gateway: 172.30.0.1
 
 volumes:
   salttalk-data:

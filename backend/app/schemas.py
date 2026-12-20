@@ -107,8 +107,9 @@ class AgentChatRequest(BaseModel):
         max_length=MAX_CLIENT_ID_LENGTH,
         pattern=ANONYMOUS_ID_PATTERN,
         description=(
-            "Необязательный анонимный идентификатор клиента для изоляции сохранённых "
-            "переводов и подтверждений. Не является аутентификацией."
+            "Необязательный client_id Academy для изоляции сохранённых переводов, "
+            "диалогов и подтверждений. Для приватных запросов обязателен действующий "
+            "credential Academy (X-Academy-Credential или Bearer)."
         ),
     )
     conversation_id: str | None = Field(
@@ -160,7 +161,10 @@ class AgentConfirmRequest(BaseModel):
         min_length=1,
         max_length=MAX_CLIENT_ID_LENGTH,
         pattern=ANONYMOUS_ID_PATTERN,
-        description="Анонимный client_id, которому принадлежит подтверждение.",
+        description=(
+            "client_id Academy, которому принадлежит подтверждение; требуется "
+            "действующий credential этого профиля."
+        ),
     )
     approved: bool = Field(description="true — подтвердить действие, false — отклонить.")
     conversation_id: str | None = Field(
@@ -206,3 +210,150 @@ class AgentChatResponse(BaseModel):
     model: str
     is_mock: bool
     notice: str | None
+
+
+# --- SaltTalk: Secret Network Academy ---
+
+
+class AcademyProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    nickname: str = Field(min_length=1, max_length=30)
+
+    @field_validator("nickname")
+    @classmethod
+    def validate_nickname_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("nickname не должен состоять только из пробелов")
+        return cleaned
+
+
+class AcademyAnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    option_id: str = Field(min_length=1, max_length=128)
+
+
+class AcademyCardStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    status: Literal["learning", "mastered"]
+
+
+class AcademyMissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    option_id: str | None = Field(default=None, min_length=1, max_length=128)
+    option_ids: list[str] | None = Field(default=None, max_length=20)
+    text: str | None = Field(default=None, max_length=300)
+
+
+class AcademyResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+
+
+class AcademyOnboardingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    action: Literal["progress", "training", "skip", "complete"]
+    step: int = Field(default=0, ge=0, le=20)
+    answer: str | None = Field(default=None, max_length=100)
+    option_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+class AcademyLevelCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    option_id: str = Field(min_length=1, max_length=128)
+
+
+class AcademyBotMatchCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    mode: Literal["word", "code", "sentence", "mixed"]
+    difficulty: Literal["easy", "normal", "hard"]
+    trial: bool = False
+
+
+class AcademyBotAnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+    round_index: int = Field(ge=0, le=20)
+    answer: str = Field(min_length=1, max_length=300)
+
+
+class AcademyBotNextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+
+
+class AcademyRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )
+
+
+class AcademyPvpTicketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(
+        min_length=1,
+        max_length=MAX_CLIENT_ID_LENGTH,
+        pattern=ANONYMOUS_ID_PATTERN,
+    )

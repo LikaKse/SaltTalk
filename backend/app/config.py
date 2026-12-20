@@ -7,10 +7,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
-from dataclasses import dataclass
+import sys
+import tempfile
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
@@ -50,9 +54,102 @@ USER_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
 AI_MAX_CONCURRENCY_LIMIT = 64
 AI_QUEUE_MAX_SIZE_LIMIT = 1000
 AI_QUEUE_TIMEOUT_SECONDS_MAX = 120.0
+# Academy: дневной лимит бонусного XP за повторение терминов, rate limit мутаций
+# и максимальный размер входящего WebSocket-сообщения PvP.
+ACADEMY_DAILY_REPEAT_XP_LIMIT_DEFAULT = 50
+ACADEMY_DAILY_REPEAT_XP_LIMIT_MAX = 100000
+ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_DEFAULT = 120
+ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_LIMIT = 100000
+ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+ACADEMY_WS_MAX_MESSAGE_BYTES_DEFAULT = 16384
+ACADEMY_WS_MAX_MESSAGE_BYTES_MIN = 1024
+ACADEMY_WS_MAX_MESSAGE_BYTES_LIMIT = 1048576
+
+# AUD-05 / AUD-06 / ONLINE_DEMO: защита от массовой регистрации, злоупотреблений
+# PvP/WebSocket и безопасные лимиты для небольшого демонстрационного окружения.
+APP_MODE_LOCAL = "local"
+APP_MODE_ONLINE_DEMO = "online_demo"
+ALLOWED_APP_MODES = frozenset({APP_MODE_LOCAL, APP_MODE_ONLINE_DEMO})
+REGISTRATION_RATE_LIMIT_REQUESTS_DEFAULT = 10
+REGISTRATION_RATE_LIMIT_REQUESTS_LIMIT = 1000
+REGISTRATION_WINDOW_SECONDS_DEFAULT = 600
+REGISTRATION_WINDOW_SECONDS_LIMIT = 86400
+ACADEMY_MAX_PROFILES_TOTAL_DEFAULT = 500
+ACADEMY_MAX_PROFILES_TOTAL_LIMIT = 100000
+PUBLIC_RATE_LIMIT_REQUESTS_DEFAULT = 300
+PUBLIC_RATE_LIMIT_REQUESTS_LIMIT = 100000
+PUBLIC_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+PUBLIC_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+AUTH_RATE_LIMIT_REQUESTS_DEFAULT = 1200
+AUTH_RATE_LIMIT_REQUESTS_LIMIT = 100000
+AUTH_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+AUTH_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+PVP_TICKET_RATE_LIMIT_REQUESTS_DEFAULT = 30
+PVP_TICKET_RATE_LIMIT_REQUESTS_LIMIT = 10000
+PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+PVP_TICKET_IP_RATE_LIMIT_REQUESTS_DEFAULT = 120
+PVP_TICKET_IP_RATE_LIMIT_REQUESTS_LIMIT = 50000
+PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_DEFAULT = 10
+PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_LIMIT = 10000
+PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_DEFAULT = 60
+PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_LIMIT = 50000
+PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_DEFAULT = 60
+PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_LIMIT = 86400
+PVP_MAX_ACTIVE_ROOMS_DEFAULT = 100
+PVP_MAX_ACTIVE_ROOMS_LIMIT = 10000
+PVP_MAX_TOTAL_CONNECTIONS_DEFAULT = 200
+PVP_MAX_TOTAL_CONNECTIONS_LIMIT = 50000
+PVP_MAX_PENDING_CONNECTIONS_DEFAULT = 30
+PVP_MAX_PENDING_CONNECTIONS_LIMIT = 1000
+PVP_WAITING_ROOM_TTL_SECONDS_DEFAULT = 900.0
+PVP_WAITING_ROOM_TTL_SECONDS_LIMIT = 86400.0
+PVP_QUEUE_TTL_SECONDS_DEFAULT = 300.0
+PVP_QUEUE_TTL_SECONDS_LIMIT = 3600.0
+DEFAULT_TRUSTED_PROXY_CIDRS: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
+ONLINE_DEMO_SECRET_MIN_LENGTH = 24
+GRAFANA_PASSWORD_MIN_LENGTH = 12
+DEMO_ACCESS_CODE_MIN_LENGTH = 8
+_WEAK_SECRET_MARKERS = (
+    "change_me",
+    "change-me",
+    "changeme",
+    "replace_me",
+    "replace-me",
+    "example",
+    "placeholder",
+    "admin",
+    "password",
+)
+
+
+def _is_weak_secret(value: str | None, *, min_length: int) -> bool:
+    cleaned = (value or "").strip()
+    if len(cleaned) < min_length:
+        return True
+    lowered = cleaned.lower()
+    return any(marker in lowered for marker in _WEAK_SECRET_MARKERS)
 
 DEFAULT_DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "salttalk.sqlite3"
 DEFAULT_KNOWLEDGE_DIR = Path(__file__).resolve().parent / "rag" / "knowledge"
+
+
+def is_test_environment() -> bool:
+    """Определяет запуск внутри pytest, включая импорт модулей на этапе collection."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return any(name == "pytest" or name.startswith("_pytest") for name in sys.modules)
+
+
+def _default_settings_database_path() -> str:
+    """Безопасный путь БД для Settings(): в тестах — уникальная временная БД."""
+    if not is_test_environment():
+        return str(DEFAULT_DATABASE_PATH)
+    base_dir = os.environ.get("SALTALK_TEST_DB_DIR") or tempfile.gettempdir()
+    return str(Path(base_dir) / f"salttalk-test-{os.getpid()}-{uuid.uuid4().hex}.sqlite3")
 
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
@@ -81,7 +178,7 @@ class Settings:
     agent_max_history_chars: int = AGENT_MAX_HISTORY_CHARS_DEFAULT
     agent_max_tool_argument_chars: int = AGENT_MAX_TOOL_ARGUMENT_CHARS_DEFAULT
     agent_max_tool_result_chars: int = AGENT_MAX_TOOL_RESULT_CHARS_DEFAULT
-    database_path: str = str(DEFAULT_DATABASE_PATH)
+    database_path: str = field(default_factory=_default_settings_database_path)
     knowledge_dir: str = str(DEFAULT_KNOWLEDGE_DIR)
     agent_confirmation_ttl_seconds: float = AGENT_CONFIRMATION_TTL_SECONDS_DEFAULT
     # Day 33: monitoring, retries, cost config, notifications and alerts.
@@ -114,6 +211,37 @@ class Settings:
     ai_max_concurrency: int = 4
     ai_queue_max_size: int = 16
     ai_queue_timeout_seconds: float = 5.0
+    # Academy: экономика и защита WebSocket.
+    academy_daily_repeat_xp_limit: int = ACADEMY_DAILY_REPEAT_XP_LIMIT_DEFAULT
+    academy_mutation_rate_limit_requests: int = ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_DEFAULT
+    academy_mutation_rate_limit_window_seconds: int = ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    academy_ws_max_message_bytes: int = ACADEMY_WS_MAX_MESSAGE_BYTES_DEFAULT
+    # AST-05/06/07: режим запуска, доверенные прокси и защита онлайн-демонстрации.
+    mode: str = APP_MODE_LOCAL
+    trusted_proxy_cidrs: tuple[str, ...] = DEFAULT_TRUSTED_PROXY_CIDRS
+    require_https: bool = False
+    demo_access_code: str | None = None
+    grafana_admin_password: str | None = None
+    # AUD-05: лимиты регистрации, публичных/AI-запросов, PvP и WebSocket.
+    registration_rate_limit_requests: int = REGISTRATION_RATE_LIMIT_REQUESTS_DEFAULT
+    registration_rate_limit_window_seconds: int = REGISTRATION_WINDOW_SECONDS_DEFAULT
+    academy_max_profiles_total: int = ACADEMY_MAX_PROFILES_TOTAL_DEFAULT
+    public_rate_limit_requests: int = PUBLIC_RATE_LIMIT_REQUESTS_DEFAULT
+    public_rate_limit_window_seconds: int = PUBLIC_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    auth_rate_limit_requests: int = AUTH_RATE_LIMIT_REQUESTS_DEFAULT
+    auth_rate_limit_window_seconds: int = AUTH_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    pvp_ticket_rate_limit_requests: int = PVP_TICKET_RATE_LIMIT_REQUESTS_DEFAULT
+    pvp_ticket_rate_limit_window_seconds: int = PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    pvp_ticket_ip_rate_limit_requests: int = PVP_TICKET_IP_RATE_LIMIT_REQUESTS_DEFAULT
+    pvp_room_create_rate_limit_requests: int = PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_DEFAULT
+    pvp_room_rate_limit_window_seconds: int = PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    pvp_ws_connect_rate_limit_requests: int = PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_DEFAULT
+    pvp_ws_connect_rate_limit_window_seconds: int = PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_DEFAULT
+    pvp_max_active_rooms: int = PVP_MAX_ACTIVE_ROOMS_DEFAULT
+    pvp_max_total_connections: int = PVP_MAX_TOTAL_CONNECTIONS_DEFAULT
+    pvp_max_pending_connections: int = PVP_MAX_PENDING_CONNECTIONS_DEFAULT
+    pvp_waiting_room_ttl_seconds: float = PVP_WAITING_ROOM_TTL_SECONDS_DEFAULT
+    pvp_queue_ttl_seconds: float = PVP_QUEUE_TTL_SECONDS_DEFAULT
 
     def __post_init__(self) -> None:
         if not 1 <= self.agent_max_tool_calls <= AGENT_MAX_TOOL_CALLS_LIMIT:
@@ -263,6 +391,143 @@ class Settings:
                 "AI_QUEUE_TIMEOUT_SECONDS должен быть больше 0 и не больше "
                 f"{AI_QUEUE_TIMEOUT_SECONDS_MAX:g}"
             )
+        if not 0 <= self.academy_daily_repeat_xp_limit <= ACADEMY_DAILY_REPEAT_XP_LIMIT_MAX:
+            raise ValueError(
+                "ACADEMY_DAILY_REPEAT_XP_LIMIT должен быть от 0 до "
+                f"{ACADEMY_DAILY_REPEAT_XP_LIMIT_MAX}"
+            )
+        if not 0 <= self.academy_mutation_rate_limit_requests <= ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError(
+                "ACADEMY_MUTATION_RATE_LIMIT_REQUESTS должен быть от 0 до "
+                f"{ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_LIMIT}"
+            )
+        if not 1 <= self.academy_mutation_rate_limit_window_seconds <= ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError(
+                "ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS должен быть от 1 до "
+                f"{ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_LIMIT}"
+            )
+        if not ACADEMY_WS_MAX_MESSAGE_BYTES_MIN <= self.academy_ws_max_message_bytes <= ACADEMY_WS_MAX_MESSAGE_BYTES_LIMIT:
+            raise ValueError(
+                "ACADEMY_WS_MAX_MESSAGE_BYTES должен быть от "
+                f"{ACADEMY_WS_MAX_MESSAGE_BYTES_MIN} до {ACADEMY_WS_MAX_MESSAGE_BYTES_LIMIT}"
+            )
+        normalized_mode = (self.mode or APP_MODE_LOCAL).strip().lower().replace("-", "_")
+        if normalized_mode not in ALLOWED_APP_MODES:
+            raise ValueError(
+                "SALTALK_MODE должен быть одним из: " + ", ".join(sorted(ALLOWED_APP_MODES))
+            )
+        object.__setattr__(self, "mode", normalized_mode)
+        if not self.trusted_proxy_cidrs:
+            raise ValueError("TRUSTED_PROXY_CIDRS не должен быть пустым")
+        for raw_cidr in self.trusted_proxy_cidrs:
+            try:
+                ipaddress.ip_network(str(raw_cidr).strip(), strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TRUSTED_PROXY_CIDRS: некорректная сеть {raw_cidr!r}"
+                ) from exc
+        if not 0 <= self.registration_rate_limit_requests <= REGISTRATION_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("REGISTRATION_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.registration_rate_limit_window_seconds <= REGISTRATION_WINDOW_SECONDS_LIMIT:
+            raise ValueError("REGISTRATION_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 0 <= self.academy_max_profiles_total <= ACADEMY_MAX_PROFILES_TOTAL_LIMIT:
+            raise ValueError("ACADEMY_MAX_PROFILES_TOTAL вне допустимого диапазона")
+        if not 0 <= self.public_rate_limit_requests <= PUBLIC_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("PUBLIC_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.public_rate_limit_window_seconds <= PUBLIC_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError("PUBLIC_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 0 <= self.auth_rate_limit_requests <= AUTH_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("AUTH_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.auth_rate_limit_window_seconds <= AUTH_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError("AUTH_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 0 <= self.pvp_ticket_rate_limit_requests <= PVP_TICKET_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("PVP_TICKET_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.pvp_ticket_rate_limit_window_seconds <= PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError("PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 0 <= self.pvp_ticket_ip_rate_limit_requests <= PVP_TICKET_IP_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("PVP_TICKET_IP_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 0 <= self.pvp_room_create_rate_limit_requests <= PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.pvp_room_rate_limit_window_seconds <= PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError("PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 0 <= self.pvp_ws_connect_rate_limit_requests <= PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_LIMIT:
+            raise ValueError("PVP_WS_CONNECT_RATE_LIMIT_REQUESTS вне допустимого диапазона")
+        if not 1 <= self.pvp_ws_connect_rate_limit_window_seconds <= PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_LIMIT:
+            raise ValueError("PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS вне допустимого диапазона")
+        if not 1 <= self.pvp_max_active_rooms <= PVP_MAX_ACTIVE_ROOMS_LIMIT:
+            raise ValueError("PVP_MAX_ACTIVE_ROOMS вне допустимого диапазона")
+        if not 1 <= self.pvp_max_total_connections <= PVP_MAX_TOTAL_CONNECTIONS_LIMIT:
+            raise ValueError("PVP_MAX_TOTAL_CONNECTIONS вне допустимого диапазона")
+        if not 1 <= self.pvp_max_pending_connections <= PVP_MAX_PENDING_CONNECTIONS_LIMIT:
+            raise ValueError("PVP_MAX_PENDING_CONNECTIONS вне допустимого диапазона")
+        if (
+            not math.isfinite(self.pvp_waiting_room_ttl_seconds)
+            or self.pvp_waiting_room_ttl_seconds <= 0
+            or self.pvp_waiting_room_ttl_seconds > PVP_WAITING_ROOM_TTL_SECONDS_LIMIT
+        ):
+            raise ValueError("PVP_WAITING_ROOM_TTL_SECONDS вне допустимого диапазона")
+        if (
+            not math.isfinite(self.pvp_queue_ttl_seconds)
+            or self.pvp_queue_ttl_seconds <= 0
+            or self.pvp_queue_ttl_seconds > PVP_QUEUE_TTL_SECONDS_LIMIT
+        ):
+            raise ValueError("PVP_QUEUE_TTL_SECONDS вне допустимого диапазона")
+        if self.mode == APP_MODE_ONLINE_DEMO:
+            self._validate_online_demo()
+
+    def _validate_online_demo(self) -> None:
+        if self.ai_provider != "mock":
+            raise ValueError("ONLINE_DEMO требует AI_PROVIDER=mock (без платных AI-вызовов)")
+        if self.openai_api_key:
+            raise ValueError("ONLINE_DEMO не допускает OPENAI_API_KEY")
+        try:
+            resolved_db = Path(self.database_path).expanduser().resolve()
+        except OSError:
+            resolved_db = Path(self.database_path).expanduser()
+        if resolved_db == DEFAULT_DATABASE_PATH.resolve() or resolved_db.name == "salttalk.sqlite3":
+            raise ValueError(
+                "ONLINE_DEMO должен использовать отдельную демонстрационную SQLite, "
+                "а не пользовательскую salttalk.sqlite3"
+            )
+        if not self.require_https:
+            raise ValueError("ONLINE_DEMO требует REQUIRE_HTTPS=true (HTTPS/WSS за доверенным proxy)")
+        if self.monitoring_test_mode:
+            raise ValueError("ONLINE_DEMO требует MONITORING_TEST_MODE=false")
+        if _is_weak_secret(self.monitoring_api_token, min_length=ONLINE_DEMO_SECRET_MIN_LENGTH):
+            raise ValueError(
+                "ONLINE_DEMO требует безопасный MONITORING_API_TOKEN "
+                f"(минимум {ONLINE_DEMO_SECRET_MIN_LENGTH} символов, без слабых значений)"
+            )
+        if _is_weak_secret(self.grafana_admin_password, min_length=GRAFANA_PASSWORD_MIN_LENGTH):
+            raise ValueError(
+                "ONLINE_DEMO требует безопасный GRAFANA_ADMIN_PASSWORD "
+                f"(минимум {GRAFANA_PASSWORD_MIN_LENGTH} символов, без admin/change_me)"
+            )
+        if _is_weak_secret(self.demo_access_code, min_length=DEMO_ACCESS_CODE_MIN_LENGTH):
+            raise ValueError(
+                "ONLINE_DEMO требует DEMO_ACCESS_CODE для ограничения доступа приглашённых "
+                f"(минимум {DEMO_ACCESS_CODE_MIN_LENGTH} символов, без слабых значений)"
+            )
+        required_positive = (
+            ("USER_RATE_LIMIT_REQUESTS", self.user_rate_limit_requests),
+            ("REGISTRATION_RATE_LIMIT_REQUESTS", self.registration_rate_limit_requests),
+            ("ACADEMY_MAX_PROFILES_TOTAL", self.academy_max_profiles_total),
+            ("PUBLIC_RATE_LIMIT_REQUESTS", self.public_rate_limit_requests),
+            ("AUTH_RATE_LIMIT_REQUESTS", self.auth_rate_limit_requests),
+            ("PVP_TICKET_RATE_LIMIT_REQUESTS", self.pvp_ticket_rate_limit_requests),
+            ("PVP_TICKET_IP_RATE_LIMIT_REQUESTS", self.pvp_ticket_ip_rate_limit_requests),
+            ("PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS", self.pvp_room_create_rate_limit_requests),
+            ("PVP_WS_CONNECT_RATE_LIMIT_REQUESTS", self.pvp_ws_connect_rate_limit_requests),
+            ("PVP_MAX_ACTIVE_ROOMS", self.pvp_max_active_rooms),
+            ("PVP_MAX_TOTAL_CONNECTIONS", self.pvp_max_total_connections),
+            ("PVP_MAX_PENDING_CONNECTIONS", self.pvp_max_pending_connections),
+            ("ACADEMY_MUTATION_RATE_LIMIT_REQUESTS", self.academy_mutation_rate_limit_requests),
+        )
+        for name, value in required_positive:
+            if int(value) <= 0:
+                raise ValueError(f"ONLINE_DEMO требует обязательный ресурсный лимит {name} > 0")
+        if not self.trusted_proxy_cidrs:
+            raise ValueError("ONLINE_DEMO требует явный TRUSTED_PROXY_CIDRS")
 
 
 def _validate_model_pricing_json(raw: str) -> None:
@@ -403,6 +668,15 @@ def _parse_bounded_float(
     return value
 
 
+def _parse_trusted_proxies(raw: str | None) -> tuple[str, ...]:
+    if raw is None:
+        return DEFAULT_TRUSTED_PROXY_CIDRS
+    cleaned = raw.strip()
+    if not cleaned:
+        return ()
+    return tuple(item.strip() for item in cleaned.split(",") if item.strip())
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Собирает настройки из окружения.
 
@@ -418,6 +692,17 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if ai_provider not in ALLOWED_AI_PROVIDERS:
         allowed = ", ".join(sorted(ALLOWED_AI_PROVIDERS))
         raise ValueError(f"Неизвестный AI_PROVIDER={ai_provider!r}. Допустимо: {allowed}")
+    online_flag = _parse_bool(
+        "ONLINE_DEMO", _clean(source.get("ONLINE_DEMO")), default=False
+    )
+    raw_mode = _clean(source.get("SALTALK_MODE")) or (
+        APP_MODE_ONLINE_DEMO if online_flag else APP_MODE_LOCAL
+    )
+    mode = raw_mode.strip().lower().replace("-", "_")
+    if mode not in ALLOWED_APP_MODES:
+        raise ValueError("SALTALK_MODE должен быть local или online_demo")
+    if mode == APP_MODE_ONLINE_DEMO and _clean(source.get("AI_PROVIDER")) is None:
+        ai_provider = "mock"
 
     return Settings(
         ai_provider=ai_provider,
@@ -620,5 +905,175 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             default=5.0,
             minimum=0.0,
             maximum=AI_QUEUE_TIMEOUT_SECONDS_MAX,
+        ),
+        academy_daily_repeat_xp_limit=_parse_bounded_int(
+            "ACADEMY_DAILY_REPEAT_XP_LIMIT",
+            _clean(source.get("ACADEMY_DAILY_REPEAT_XP_LIMIT")),
+            default=ACADEMY_DAILY_REPEAT_XP_LIMIT_DEFAULT,
+            minimum=0,
+            maximum=ACADEMY_DAILY_REPEAT_XP_LIMIT_MAX,
+        ),
+        academy_mutation_rate_limit_requests=_parse_bounded_int(
+            "ACADEMY_MUTATION_RATE_LIMIT_REQUESTS",
+            _clean(source.get("ACADEMY_MUTATION_RATE_LIMIT_REQUESTS")),
+            default=ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=ACADEMY_MUTATION_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        academy_mutation_rate_limit_window_seconds=_parse_bounded_int(
+            "ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS")),
+            default=ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=ACADEMY_MUTATION_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        academy_ws_max_message_bytes=_parse_bounded_int(
+            "ACADEMY_WS_MAX_MESSAGE_BYTES",
+            _clean(source.get("ACADEMY_WS_MAX_MESSAGE_BYTES")),
+            default=ACADEMY_WS_MAX_MESSAGE_BYTES_DEFAULT,
+            minimum=ACADEMY_WS_MAX_MESSAGE_BYTES_MIN,
+            maximum=ACADEMY_WS_MAX_MESSAGE_BYTES_LIMIT,
+        ),
+        mode=mode,
+        trusted_proxy_cidrs=_parse_trusted_proxies(source.get("TRUSTED_PROXY_CIDRS")),
+        require_https=_parse_bool(
+            "REQUIRE_HTTPS",
+            _clean(source.get("REQUIRE_HTTPS")),
+            default=False,
+        ),
+        demo_access_code=_clean(source.get("DEMO_ACCESS_CODE")),
+        grafana_admin_password=_clean(source.get("GRAFANA_ADMIN_PASSWORD")),
+        registration_rate_limit_requests=_parse_bounded_int(
+            "REGISTRATION_RATE_LIMIT_REQUESTS",
+            _clean(source.get("REGISTRATION_RATE_LIMIT_REQUESTS")),
+            default=REGISTRATION_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=REGISTRATION_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        registration_rate_limit_window_seconds=_parse_bounded_int(
+            "REGISTRATION_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("REGISTRATION_RATE_LIMIT_WINDOW_SECONDS")),
+            default=REGISTRATION_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=REGISTRATION_WINDOW_SECONDS_LIMIT,
+        ),
+        academy_max_profiles_total=_parse_bounded_int(
+            "ACADEMY_MAX_PROFILES_TOTAL",
+            _clean(source.get("ACADEMY_MAX_PROFILES_TOTAL")),
+            default=ACADEMY_MAX_PROFILES_TOTAL_DEFAULT,
+            minimum=0,
+            maximum=ACADEMY_MAX_PROFILES_TOTAL_LIMIT,
+        ),
+        public_rate_limit_requests=_parse_bounded_int(
+            "PUBLIC_RATE_LIMIT_REQUESTS",
+            _clean(source.get("PUBLIC_RATE_LIMIT_REQUESTS")),
+            default=PUBLIC_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=PUBLIC_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        public_rate_limit_window_seconds=_parse_bounded_int(
+            "PUBLIC_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("PUBLIC_RATE_LIMIT_WINDOW_SECONDS")),
+            default=PUBLIC_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=PUBLIC_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        auth_rate_limit_requests=_parse_bounded_int(
+            "AUTH_RATE_LIMIT_REQUESTS",
+            _clean(source.get("AUTH_RATE_LIMIT_REQUESTS")),
+            default=AUTH_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=AUTH_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        auth_rate_limit_window_seconds=_parse_bounded_int(
+            "AUTH_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("AUTH_RATE_LIMIT_WINDOW_SECONDS")),
+            default=AUTH_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=AUTH_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        pvp_ticket_rate_limit_requests=_parse_bounded_int(
+            "PVP_TICKET_RATE_LIMIT_REQUESTS",
+            _clean(source.get("PVP_TICKET_RATE_LIMIT_REQUESTS")),
+            default=PVP_TICKET_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=PVP_TICKET_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        pvp_ticket_rate_limit_window_seconds=_parse_bounded_int(
+            "PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS")),
+            default=PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=PVP_TICKET_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        pvp_ticket_ip_rate_limit_requests=_parse_bounded_int(
+            "PVP_TICKET_IP_RATE_LIMIT_REQUESTS",
+            _clean(source.get("PVP_TICKET_IP_RATE_LIMIT_REQUESTS")),
+            default=PVP_TICKET_IP_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=PVP_TICKET_IP_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        pvp_room_create_rate_limit_requests=_parse_bounded_int(
+            "PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS",
+            _clean(source.get("PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS")),
+            default=PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        pvp_room_rate_limit_window_seconds=_parse_bounded_int(
+            "PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS")),
+            default=PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=PVP_ROOM_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        pvp_ws_connect_rate_limit_requests=_parse_bounded_int(
+            "PVP_WS_CONNECT_RATE_LIMIT_REQUESTS",
+            _clean(source.get("PVP_WS_CONNECT_RATE_LIMIT_REQUESTS")),
+            default=PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_DEFAULT,
+            minimum=0,
+            maximum=PVP_WS_CONNECT_RATE_LIMIT_REQUESTS_LIMIT,
+        ),
+        pvp_ws_connect_rate_limit_window_seconds=_parse_bounded_int(
+            "PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS",
+            _clean(source.get("PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS")),
+            default=PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_DEFAULT,
+            minimum=1,
+            maximum=PVP_WS_CONNECT_RATE_LIMIT_WINDOW_SECONDS_LIMIT,
+        ),
+        pvp_max_active_rooms=_parse_bounded_int(
+            "PVP_MAX_ACTIVE_ROOMS",
+            _clean(source.get("PVP_MAX_ACTIVE_ROOMS")),
+            default=PVP_MAX_ACTIVE_ROOMS_DEFAULT,
+            minimum=1,
+            maximum=PVP_MAX_ACTIVE_ROOMS_LIMIT,
+        ),
+        pvp_max_total_connections=_parse_bounded_int(
+            "PVP_MAX_TOTAL_CONNECTIONS",
+            _clean(source.get("PVP_MAX_TOTAL_CONNECTIONS")),
+            default=PVP_MAX_TOTAL_CONNECTIONS_DEFAULT,
+            minimum=1,
+            maximum=PVP_MAX_TOTAL_CONNECTIONS_LIMIT,
+        ),
+        pvp_max_pending_connections=_parse_bounded_int(
+            "PVP_MAX_PENDING_CONNECTIONS",
+            _clean(source.get("PVP_MAX_PENDING_CONNECTIONS")),
+            default=PVP_MAX_PENDING_CONNECTIONS_DEFAULT,
+            minimum=1,
+            maximum=PVP_MAX_PENDING_CONNECTIONS_LIMIT,
+        ),
+        pvp_waiting_room_ttl_seconds=_parse_bounded_float(
+            "PVP_WAITING_ROOM_TTL_SECONDS",
+            _clean(source.get("PVP_WAITING_ROOM_TTL_SECONDS")),
+            default=PVP_WAITING_ROOM_TTL_SECONDS_DEFAULT,
+            minimum=0.0,
+            maximum=PVP_WAITING_ROOM_TTL_SECONDS_LIMIT,
+        ),
+        pvp_queue_ttl_seconds=_parse_bounded_float(
+            "PVP_QUEUE_TTL_SECONDS",
+            _clean(source.get("PVP_QUEUE_TTL_SECONDS")),
+            default=PVP_QUEUE_TTL_SECONDS_DEFAULT,
+            minimum=0.0,
+            maximum=PVP_QUEUE_TTL_SECONDS_LIMIT,
         ),
     )

@@ -1311,7 +1311,7 @@ pip install -r requirements-dev.txt
 # опционально: конфигурация backend
 # cp ../.env.example ../.env
 
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --ws-max-size 16384
 ```
 
 Проверка: `curl http://127.0.0.1:8000/health` или `http://127.0.0.1:8000/docs`.
@@ -1319,7 +1319,7 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 Для доступа с физического мобильного устройства запустите backend на всех интерфейсах:
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000 --ws-max-size 16384
 ```
 
 ### 2. Web
@@ -1424,11 +1424,224 @@ npm run export:android -w @salttalk/mobile
 
 ---
 
+## Day 35 — Хакерская арена и кот Анонимус
+
+Раздел **«Хакерская арена»** (`web/src/HackerArena.tsx`, `web/src/hacker-arena.css`,
+`web/src/hacker-arena/`) полностью клиентский: backend, API-контракты и SQLite не менялись.
+Алгоритм солёного языка повторён в `web/src/hacker-arena/game.ts` один-в-один с
+`backend/app/salt.py`, поэтому задания совпадают с переводчиком SaltTalk.
+
+- **Экраны:** главная арена (заголовок, слоган, кот, три карточки испытаний, «Битва с ботом»,
+  «Мои результаты», последние матчи), матч-терминал (раунд, прогресс, тип испытания, задание,
+  варианты/поле ответа, подтверждение, реакция кота, результат ответа и очки), экран итогов
+  (победа/поражение, очки, правильные ответы, ошибки, опыт, новый уровень, «Играть снова» /
+  «Вернуться на арену»), «Мои результаты» с историей и «Рейтингом хакеров», модальное окно
+  профиля и настроек.
+- **Испытания:** «Взлом слов» (выбор перевода слова), «Взлом шифра» (ввод расшифровки),
+  «Взлом предложений» (выбор перевода предложения), «Битва с ботом» (6 смешанных раундов
+  против БОТ-СОЛЬ).
+- **Опыт и уровень:** +10 XP за верный ответ, +20 XP за победу, +5 XP за поражение;
+  1 уровень = 100 XP; прогресс хранится в `localStorage` (`salttalk.hacker-arena.v1`).
+- **Маскот:** `web/src/Mascot.tsx` — кот Анонимус (Secret Network) с набором состояний
+  `default`, `thinking`, `success`, `failure`, `battle`. Векторные ассеты для Web лежат в
+  `web/src/assets/mascot/*.svg` (прозрачный фон, без внешних URL), оптимизированные
+  прозрачные PNG для React Native — в `mobile/assets/mascot/*.png`, их подключает
+  `mobile/src/Mascot.tsx`. Состояния привязаны к онбордингу профиля `#1337` (`default`),
+  экрану матча (`thinking`/`battle`) и экрану результата (`success`/`failure`).
+- **Запуск:** `npm run dev:web` → `http://127.0.0.1:5173/` (главный экран — арена).
+  Production-сборка: `npm run build:web`; просмотр: `npm run preview -w @salttalk/web` →
+  `http://127.0.0.1:4173/`. Переводчики и AI-помощник доступны из навигации арены.
+
+---
+
+## Исправления по итогам аудита: D-01, D-02, D-04
+
+- **D-01 — изоляция тестов SQLite.** `backend/tests/conftest.py` задаёт временный каталог и `SALTALK_DB_PATH`/`SALTALK_TEST_DB_DIR` для каждого теста; `Settings()` в тестовом окружении использует уникальную временную БД; `Database` блокирует открытие основной пользовательской SQLite из pytest fail-fast. Глобальный `app.main:app` при collection также создаётся с временной БД.
+- **D-02 — серверная авторитетность VS BOT.** Добавлены `academy_bot_matches` (миграция 8) и API `POST /api/academy/arena/matches`, `GET /api/academy/arena/matches/{match_id}`, `POST /api/academy/arena/matches/{match_id}/answer`, `POST /api/academy/arena/matches/{match_id}/next`. Сервер сам генерирует задания, хранит правильные ответы, проверяет раунды, таймер 30 с, штрафы, серии, бота и начисляет награды атомарно и идемпотентно. Старый `POST /api/academy/arena/result` удалён.
+- **D-04 — WebSocket в Nginx.** В `deploy/nginx/default.conf` добавлен отдельный `location ^~ /api/academy/pvp/ws/` с `Upgrade`/`Connection "upgrade"`, `proxy_buffering off` и таймаутами 600 с; HTTP `/api/` и запрет `/metrics`/`/internal` сохранены. Live-проверка через Docker/Nginx не выполнялась при недоступном Docker daemon.
+
+---
+
+## Этап 6.2.2 — исправления D-03, D-05, D-06, D-07, D-08
+
+### D-03 — анонимная аутентификация Academy
+
+- Новый агент по-прежнему создаётся без email/телефона/имени: `POST /api/academy/agents` создаёт профиль `1337` с котом Анонимусом, начальным рангом и онбордингом и один раз возвращает `{client_id, credential, profile}`. `client_id` — только идентификатор, не секрет.
+- Backend хранит секрет как `scrypt`-хеш (`scrypt$16384$8$1$salt$digest`) в `academy_credentials`; открытый `credential` клиенту больше нигде не возвращается. Web хранит `{clientId, credential}` в `localStorage` (`salttalk.academy.credentials.v1`), Mobile — в `AsyncStorage` тем же ключом. API-клиент добавляет заголовок `X-Academy-Credential` (также поддерживается `Authorization: Bearer`) ко всем приватным запросам Academy.
+- Все приватные маршруты Academy (профиль, никнейм, онбординг, карточки, уроки, миссии, Knowledge Vault, review, проверка уровня, VS BOT, PvP ticket, сброс прогресса) требуют подтверждения владения профилем. Публичными остаются контент и таблица лидеров; лидерборд возвращает только публичные игровые поля и не раскрывает `client_id`, credentials, историю и сессии, а отметка «ты» ставится только при валидном credential.
+- Старые браузерные/мобильные ключи `salttalk.academy.client_id` не используются для автоматического присвоения старого профиля: приложение создаёт новый анонимный профиль, оставляя старую запись и её прогресс нетронутыми. Старый профиль без credentials недоступен через публичный API и не может быть присвоен или ротирован по одному `client_id` (`409` при попытке повторной регистрации; публичного endpoint для claim/rotate нет).
+- Локальное восстановление доступа к старому профилю выполняет только доверенный администратор окружения после резервной копии SQLite:
+  ```bash
+  cd backend
+  .venv/bin/python -m app.academy.admin_cli --database ./data/salttalk.sqlite3 issue --client-id <old-client-id>
+  .venv/bin/python -m app.academy.admin_cli --database ./data/salttalk.sqlite3 revoke --client-id <old-client-id>
+  ```
+  `issue` выпускает/ротирует credential и сохраняет прогресс; `revoke` отзывает доступ без удаления профиля и наград. В этом этапе команда на реальной пользовательской SQLite не запускалась.
+
+### D-05 — одноразовые WebSocket tickets и redaction
+
+- Старый `POST /api/academy/pvp/session` удалён. Авторизованный `POST /api/academy/pvp/ticket` выдаёт короткоживущий одноразовый ticket (30 с); в SQLite (`academy_pvp_tickets`) хранится только SHA-256 хеш. Потребление атомарное: `UPDATE ... WHERE used_at IS NULL AND expires_at > now`, поэтому одновременное использование одного ticket допускает ровно одно соединение.
+- WebSocket URL `/api/academy/pvp/ws/{client_id}` не содержит токена/ticket в query string. Первое сообщение клиента — `{"type":"authenticate","ticket":"..."}`; до успешной аутентификации сервер не отправляет `hello`, данные комнаты и игровые действия, а через 5 секунд закрывает соединение с кодом `4401`. При переподключении Web и Mobile запрашивают новый ticket.
+- Добавлен `backend/app/logging_redaction.py`: редактирование `Authorization`, `X-Academy-Credential`, `Bearer`, `token/ticket/credential/secret/password` в URL, JSON и логах, с сохранением структуры `record.args` для Uvicorn `AccessFormatter`. Полезные access-логи и метрики не отключаются.
+
+### D-06 / D-07 — жизненный цикл онбординга и тренировочная задача
+
+- Миграция 9 добавляет `onboarding_status` (`not_started`, `in_progress`, `skipped`, `completed`) и `onboarding_training_passed`; существующие строки бэкфиллятся без изменения XP, карточек, истории и достижений. Старые completed-профили сохраняют награды и не получают их повторно.
+- `POST /api/academy/onboarding` принимает только `action` (`progress`, `training`, `skip`, `complete`); поле `completed=true` запрещено схемой. Прогресс сохраняется последовательно; переход к шагам 8–9 закрыт до подтверждённой сервером тренировочной задачи; `complete` требует `step >= 9` и `training_passed=true`. Пропуск (`skip`) не начисляет XP и достижение и отключает автопоказ, но обучение можно повторно открыть через «Как играть?». Полное завершение один раз начисляет 15 XP и достижение «Первые шаги агента»; повторное прохождение и параллельные запросы не дублируют награду.
+- Шаг 7 (`кот → косот`) проверяется backend-действием `training`. В Web и Mobile до проверки все варианты нейтральны (буквы A–D, без ✓ и правильной подсветки), неверный ответ показывает объяснение правила и разрешает повторную попытку, «Далее» активно только после правильного ответа, а смена варианта сбрасывает результат проверки.
+
+### D-08 — Mobile parity
+
+- В Mobile добавлены проверки уровня знаний (список доступных проверок, задание, варианты, серверная проверка, объяснение/правильный ответ, открытие уровня и обновление профиля) на существующих endpoint’ах и общих контрактах.
+- Добавлен экран `mobile/src/BotArenaPanel.tsx` для Hacker Arena VS BOT на серверном lifecycle D-02: Easy/Normal/Hard, Word Hack / Code Breaker / Sentence Hack / Mixed, серверный таймер и счёт, раунды, отправка ответов, обработка таймаута и потери соединения, итоговый экран с XP/карточками/достижениями, обновление профиля и восстановление активного матча по сохранённому `match_id`.
+- Шаг 9 онбординга в Mobile запускает настоящий пробный VS BOT матч (Mixed/Easy), сохраняет прогресс шага 9, возвращает в онбординг после матча/выхода и завершает обучение с однократным достижением. PvP-панель Mobile переведена на ticket-handshake без токена в URL.
+- Тёмная неоновая стилистика, русский кот Анонимус и агент 1337 сохранены. Native iOS/Android в этом окружении не запускались; проверены typecheck, Expo web export и интерактивный сценарий Expo web в headless Chrome.
+
+### Проверки этапа
+
+- Backend: `pytest` — **255 passed** (включая новые `test_auth_security.py`, `test_onboarding_lifecycle.py`, `test_pvp_ticket_security.py`).
+- API-клиент: `npm run test:client` — **25 passed** (добавлены проверки credential-заголовка, регистрации и VS BOT маршрутов).
+- `npm run typecheck`, `npm run build:web`, `npm run export:web -w @salttalk/mobile` — успешно.
+- Живой backend + Uvicorn: два независимых WebSocket-клиента прошли полный PvP-матч через REST ticket + первое сообщение `authenticate`; access-логи не содержат credential/ticket, query `?token=` редактируется в `[REDACTED]`.
+- Headless Chrome E2E (две независимые сессии): регистрация анонимных credentials, шаги 1–10 Web-онбординга, шаг 7 (неверно/сброс/верно), пробный матч, завершение с 15 XP и однократным достижением, повторный вход без автопоказа, HowTo replay, skip без награды, отказ в доступе к чужому профилю, PvP-комната двух браузерных сессий через ticket handshake.
+- Expo web E2E: Mobile шаги 1–10, шаг 7, полноценный пробный VS BOT матч (6 раундов, победа, +XP, достижение «Победитель арены»), восстановление активного матча после reload, возврат в онбординг, завершение, проверка уровня (неверно → объяснение → верно → уровень 2), подключение Mobile PvP через ticket.
+- Основная `backend/data/salttalk.sqlite3` не изменялась: контрольные SHA-256 и количество записей совпадают с preflight; резервная копия создана через SQLite Backup API вне репозитория до изменений.
+- D-04 остаётся **PARTIALLY FIXED**: Docker daemon в окружении недоступен (`docker compose config --quiet` проходит, статическая проверка Nginx в pytest проходит); live-проверка через Docker/Nginx не выполнялась.
+
+---
+
+## Этап 6.2.3 — исправления D-09, D-10, D-11, D-12
+
+### D-09 — отмена AI-запросов
+
+- Общий API-клиент поддерживает `AbortSignal` для `agentChat`/`agentConfirm`; при отмене выбрасывается отдельная `SaltTalkAbortError` (не сетевая/HTTP-ошибка). `AgentSession.cancelRequest()` идемпотентно отменяет активный запрос, сохраняет сообщение пользователя в транскрипте и input, показывает неошибочное уведомление «Генерация остановлена», игнорирует поздний ответ и сразу разрешает новый запрос. В Web и Mobile во время ожидания показывается кнопка «Остановить».
+- Backend отслеживает `http.disconnect` во время `/api/agent/chat` и `/api/agent/confirm`. Отмена распространяется на `asyncio`-задачу, снимает ожидание в очереди `ConcurrencyLimiter`, освобождает слот, не запускает retry и фиксирует `status='cancelled', http_status=499, error_type='request_cancelled'` в телеметрии. Уже подтверждённое действие (`/api/agent/confirm`) не откатывается; неподтверждённые `save_translation` не создаются. **Консервативная политика бюджета (AUD-02):** отмена до фактического вызова провайдера освобождает резерв без расхода; отмена после старта внешнего вызова без подтверждённого usage идемпотентно переводит резерв `daily_budget_holds` в `committed`, списывает ожидаемую стоимость в `spent_cost` и увеличивает `unknown_cost_calls`, чтобы неизвестная стоимость не считалась нулевой и отменой нельзя было обойти дневной бюджет; при известном usage списывается фактическая стоимость. Повторная отмена и повторный settle не списывают дважды, зависших `reserved`-резервов не остаётся, retry после отмены не выполняется.
+
+### D-10 — защита экономики XP и rate limit Academy API
+
+- Первое изучение термина сохраняет прежнюю награду (+20 XP); повторение — +5 XP до дневного лимита **50 XP** (UTC), настраиваемого через `ACADEMY_DAILY_REPEAT_XP_LIMIT` / `Settings.academy_daily_repeat_xp_limit`.
+- Состояние лимита хранится в SQLite-таблице `academy_daily_rewards` (миграция 10, аддитивная), обновление счётчика и XP атомарно в одной транзакции. После лимита ответы и повторения продолжают работать, карточка и `review_count` сохраняются, но XP не начисляется; показывается объяснение «Дневной бонус за повторение получен. Продолжай тренироваться — новые знания всегда доступны». Лимит не влияет на первое изучение, уроки, миссии, VS BOT и PvP и не сбрасывается `reset_progress` или перезапуском backend.
+- Профиль отдаёт `daily_bonus {repeat_xp_limit, repeat_xp_earned_today, repeat_xp_remaining}`, Web и Mobile показывают остаток/достижение лимита.
+- Добавлен отдельный лимитер изменяющих Academy-запросов (`ACADEMY_MUTATION_RATE_LIMIT_REQUESTS=120`, окно 60 с, namespace `a:` в `request_rate_limits`). Он не расходуется на GET-запросы, `/api/academy/pvp/ticket` и WebSocket-сообщения; при исчерпании возвращает `429` с `Retry-After`.
+
+### D-11 — ограничения WebSocket-сообщений
+
+- Uvicorn запускается с `--ws-max-size 16384` (Dockerfile), приложение дополнительно проверяет **байтовый** размер каждого входящего сообщения (`ACADEMY_WS_MAX_MESSAGE_BYTES=16384`, `PvpManager(max_message_bytes=...)`). Превышение закрывает соединение кодом `1009`; приложение не разбирает и не логирует вредоносный payload.
+- Для всех фреймов проверяются JSON-структура, отсутствие лишних/вложенных полей, типы и длины строковых полей (ticket ≤ 512 байт, room code ≤ 16 символов, answer ≤ 300 символов и ≤ 600 байт с учётом UTF-8). Некорректный JSON, бинарные сообщения и неизвестные типы обрабатываются без падения; rate limit 25 сообщений / 4 с сохранён. Ограничения применяются и к первичной аутентификации по ticket.
+
+### D-12 — перемешивание вариантов и стабильные ID
+
+- Добавлен `backend/app/academy/options.py`: стабильные ID вариантов (`opt_<hash>`) и детерминированное серверное перемешивание с seed (`OPTION_SHUFFLE_SEED`). `GET /api/academy/content` возвращает варианты как `{id, text}` для терминов, уроков, миссий и проверок уровней; правильные ответы и служебные поля не передаются. Повторное получение контента и перезагрузка не меняют порядок.
+- Запросы изучения термина/урока/проверки уровня/миссии принимают `option_id` / `option_ids`; backend проверяет стабильный ID, а не клиентский индекс. После ответа возвращаются `correct_option_id`, `correct_display` и `explanation`; для проверок уровней добавлены объяснения. Сохранены 52 термина (включая отдельные карточки Kubernetes и Pod), уроки, миссии и учебные определения. Тренировочная задача онбординга (шаг 7) также использует серверное перемешивание и стабильные `option_id` (`onboarding_training` в `/api/academy/content`).
+- VS BOT: seed-стабильная генерация вариантов уже хранится в `state_json`, публичное состояние не раскрывает `correctOptionId`/`correctAnswer`/`explanation`; ID вариантов и порядок стабильны при повторном `GET` и перезагрузке. PvP использует общие серверные задания комнаты для обоих игроков; explanation раскрывается только после завершения раунда.
+
+### Проверки этапа 6.2.3
+
+- Backend: **283 passed** (новые `test_cancellation.py`, `test_economy.py`, `test_websocket_limits.py`, `test_option_shuffle.py`).
+- API-клиент: **30 passed** (новые проверки AbortSignal и отмены/гонок `AgentSession`).
+- `npm run typecheck`, `npm run build:web`, `npm run export:web -w @salttalk/mobile` — успешно.
+- Живой Uvicorn E2E на временной БД: агент 1337, онбординг, изучение термина/карточка, лимит 50 XP, проверка уровня с перемешанными вариантами, VS BOT, реальный PvP через ticket, лидерборд, отмена AI-запроса в Web (`status=cancelled`, HTTP 499, `request_cancelled` в телеметрии), рестарт backend без потери прогресса; WebSocket-сообщение > 16 KiB закрыто кодом `1009`.
+- Expo web (Mobile) runtime-проверка: варианты `{id,text}`, отправка `option_id`, карточка и отображение дневного бонуса 50/50 XP. Native iOS/Android не запускались.
+- D-06 наблюдение: завершение пробного матча на шаге 9 **не является** обязательным серверным условием `complete` — сервер требует `training_passed=true` и `step>=9`; это не новый дефект D-06, но ограничение, зафиксированное для сведения.
+
+---
+
+## Этап 6.2.4 — исправления AUD-01, AUD-02, AUD-03, AUD-04, AUD-08 и UX-полировка
+
+### AUD-01 — таймер PvP
+
+- Общий helper `packages/api-client/src/pvp-timer.ts` (`pvpRemainingSeconds`) используется и в Web (`web/src/PvpArena.tsx`), и в Mobile (`mobile/src/PvpPanel.tsx`). Контракт `PvpMatchState` документирует, что `deadline_ts` и `server_now` — Unix-время в **секундах**, а клиентские метки — в миллисекундах. Таймер опирается на серверное `server_now` + локальное время получения состояния, поэтому расхождение часов клиента и сервера не ломает отсчёт; сервер остаётся единственным источником истины и отклоняет опоздавшие ответы. Фиксированные unit-тесты: `packages/api-client/test/pvp-timer.test.mjs` (старт, середина, истечение, новый раунд, reconnect, некорректный deadline, единицы измерения, clock skew).
+
+### AUD-02 — бюджет отменённых AI-запросов
+
+- Консервативная политика описана в разделе D-09 выше. Тесты в `backend/tests/test_cancellation.py`: отмена до вызова провайдера, отмена после старта без known usage, отмена без резерва (unknown cost), конкурентные отмены с исчерпанием бюджета, повторная отмена/settle без двойного списания, known usage по фактической стоимости.
+
+### AUD-03 — перемешивание вариантов онбординга
+
+- Статические варианты удалены из Web и Mobile. `GET /api/academy/content` отдаёт `onboarding_training {question, options:[{id,text}]}` через `academy/options.py`; порядок стабилен при reload. `POST /api/academy/onboarding` с `action=training` принимает `option_id`, проверяет его на backend, возвращает `correct_option_id`, `correct_display` и объяснение; неизвестный ID и старый `answer_index` отклоняются. «Далее» на шаге 7 доступна только после верного серверного ответа.
+
+### AUD-04 — отдельная карточка Pod
+
+- Добавлен самостоятельный термин `pod` (Pod / Под, уровень 3 Networking, вопрос, 4 варианта, пример, объяснение, награда как у остальных карточек). Kubernetes остаётся отдельной карточкой. Pod добавлен в `TERM_LEVEL`, PvP-пул (`PVP_POOL`), банки VS BOT (`BOT_BANKS`: word/code/sentence) и карточный пул арены Mixed. Всего **52** IT-термина.
+
+### AUD-08 — обязательный пробный матч шага 9
+
+- Миграция 11 (аддитивная): `academy_profiles.onboarding_trial_completed` и `onboarding_trial_match_id`; исторические завершённые профили бэкфиллятся как `trial_completed=1` без изменения XP/достижений.
+- `POST /api/academy/arena/matches` принимает `trial: true`; сервер сохраняет связь матча с профилем, а при завершении собственного trial-матча отмечает `onboarding_trial_completed=1` и `onboarding_trial_match_id`. Победа не обязательна. `complete` требует `training_passed`, `step>=9` и завершённый собственный trial-матч (`onboarding_trial_match_id` принадлежит этому профилю и имеет статус `finished`); подмена `match_id` из БД или чужим матчем отклоняется. Skip по-прежнему доступен без награды; повторное завершение не дублирует 15 XP/достижение; reset очищает trial-состояние. Web и Mobile сохраняют активный матч (можно продолжить после выхода/перезагрузки или начать заново) и не пускают на шаг 10 до завершения пробного матча.
+
+### UX-полировка
+
+- На мобильных экранах цели нажатия переводчика (чипы примеров, «Очистить», переключатель направления, «Улучшить с AI», «Копировать», навигационные чипы) увеличены до ~44×44 px в Web (`web/src/styles.css`) и Mobile (`mobile/App.tsx`).
+- В онбординге увеличены размеры/межстрочный интервал мелких подписей и инструкций (Web `academy.css`/`hacker-arena.css`, Mobile `AcademyPanel.tsx`); исправлен селектор `.arena-onboarding-block`, из-за которого типографика блока не применялась.
+- Переход между светлым переводчиком и неоновой Academy смягчён общими тёмно-неоновыми акцентами навигационной консоли и градиентов карточек без глобального редизайна; кот Анонимус, неоновая хакерская стилистика и русский интерфейс сохранены.
+
+### Проверки этапа 6.2.4
+
+- Backend: `pytest` — **292 passed** (добавлены тесты AUD-01–AUD-04, AUD-08 и консервативного бюджета отмены).
+- API-клиент: `npm run test:client` — **38 passed** (8 новых фиксированных тестов `pvp-timer`).
+- `npm run typecheck`, `npm run build:web`, `npm run export:web -w @salttalk/mobile` — успешно.
+- Headless Chrome E2E (две независимые Web-сессии): агент 1337, все 10 шагов онбординга с серверно перемешанным шагом 7 и обязательным пробным матчем через UI (проигран), переводчик, AI Partner с отменой и tool calling, термин/карточка, урок, миссия, проверка уровня, VS BOT через UI, полный 5-раундовый PvP через UI обоих игроков с переподключением/обновлением страницы, XP/рейтинг/история/лидерборд, повторный вход; сохранение всех 4 профилей после перезапуска backend.
+- Expo Web E2E: онбординг с перемешанными вариантами (стабильны после reload), обязательный пробный матч через Mobile UI, завершение и достижение; полный 5-раундовый PvP между Expo Web UI и Web UI, таймер 25 секунд, XP/рейтинг/история, отсутствие горизонтального overflow на 375×812.
+- Миграция временной копии пользовательской SQLite: **7 → 8 → 9 → 10 → 11** вручную и лениво через `Database`; `integrity_check=ok`, все 20 старых таблиц и данные сохранены, 4 новые таблицы и 3 индекса созданы, исторические completed-профили получили `onboarding_trial_completed=1`, credentials автоматически не созданы, локальное восстановление доступа работает.
+- Основная `backend/data/salttalk.sqlite3` не изменялась: SHA-256 `9f60f933...`, версия 7, `integrity_check=ok`, количества записей совпадают с pre-fix backup.
+- D-04 live Docker/Nginx и нативный Mobile runtime остаются непроверенными из-за отсутствия Docker daemon/nginx/`adb`/`simctl`; Expo Web не приравнивается к нативной проверке.
+
+---
+
+## Этап 6.2.5 — AUD-05, AUD-06, AUD-07 и режим ONLINE_DEMO
+
+### AUD-05 — ограничения регистрации, PvP и WebSocket
+
+- Лимиты (настраиваются через env, значения local по умолчанию / безопасный пример ONLINE_DEMO):
+  - регистрация: `REGISTRATION_RATE_LIMIT_REQUESTS=10/600с` по IP (в демо `5/600с`), `ACADEMY_MAX_PROFILES_TOTAL=500` (в демо `100`); проверка rate limit выполняется **до** scrypt, глобальная квота проверяется атомарно внутри транзакции создания профиля; превышение — `429` с `Retry-After`;
+  - публичные стателесс-запросы (`/api/translate*`): `PUBLIC_RATE_LIMIT_REQUESTS=300/60с` по IP (в демо `120/60с`), `429` + `Retry-After`;
+  - приватные запросы до проверки credential: `AUTH_RATE_LIMIT_REQUESTS=1200/60с` по IP (в демо `600/60с`);
+  - PvP tickets: `PVP_TICKET_RATE_LIMIT_REQUESTS=30/60с` на профиль, `PVP_TICKET_IP_RATE_LIMIT_REQUESTS=120/60с` на IP; просроченные/использованные tickets удаляются при выпуске и фоновым cleanup;
+  - комнаты: `PVP_ROOM_CREATE_RATE_LIMIT_REQUESTS=10/60с` на профиль, `PVP_MAX_ACTIVE_ROOMS=100` (демо `25`), `PVP_WAITING_ROOM_TTL_SECONDS=900` (демо `300`), `PVP_QUEUE_TTL_SECONDS=300`;
+  - WebSocket: `PVP_WS_CONNECT_RATE_LIMIT_REQUESTS=60/60с` на IP, `PVP_MAX_TOTAL_CONNECTIONS=200` (демо `50`), `PVP_MAX_PENDING_CONNECTIONS=30` (демо `10`), одно активное соединение на профиль (новое закрывает старое `4001`), auth timeout 5с и лимит сообщений сохранены.
+- IP клиента определяется через `backend/app/network.py`: `X-Real-IP`/`X-Forwarded-For` учитываются **только** если прямое подключение пришло от доверенного proxy из `TRUSTED_PROXY_CIDRS` (local default `127.0.0.1/32,::1/128`; Docker Nginx имеет фиксированный `172.30.0.2/32`). Nginx перезаписывает `X-Forwarded-For $remote_addr`, Uvicorn запущен с `--no-proxy-headers`.
+- `PvpManager` получил фоновый sweeper (`start()`/`shutdown()`), очищающий abandoned waiting-комнаты, matchmaking-очередь и просроченные tickets; завершённые комнаты удаляются штатно. В лимитах используются существующие SQLite-таблицы (`request_rate_limits`, `academy_pvp_tickets`), миграция схемы не требовалась.
+
+### AUD-06 — безопасный мониторинг
+
+- В `SALTALK_MODE=online_demo` запуск отклоняется, если: `AI_PROVIDER != mock` или задан `OPENAI_API_KEY`; `MONITORING_API_TOKEN` пуст/слабый (<24 символов, содержит `CHANGE_ME`/`admin`/`password`); `GRAFANA_ADMIN_PASSWORD` пуст/слабый (<12 символов, `admin`/`CHANGE_ME`); `MONITORING_TEST_MODE=true`; `DEMO_ACCESS_CODE` пуст/слабый; любой обязательный ресурсный лимит `<= 0`; `REQUIRE_HTTPS=false`; используется пользовательская `salttalk.sqlite3`/default БД; пуст `TRUSTED_PROXY_CIDRS`.
+- `require_monitoring_access`: пустой токен разрешён только в `local`; в `online_demo` `/metrics` и `/internal/monitoring/*` всегда требуют `Authorization: Bearer`/`X-Monitoring-Token` (валидный токен), `/internal/monitoring/simulate` закрыт (`404` при `MONITORING_TEST_MODE=false`). Health не содержит секретов/путей/токенов.
+- Nginx (`deploy/nginx/default.conf` и `deploy/nginx/online-demo.conf`) блокирует `/metrics` и `/internal/` (`404`); online-demo конфиг слушает TLS 443, редиректит HTTP→HTTPS, добавляет HSTS; Prometheus собирает `/metrics` по внутренней Docker-сети с Bearer-токеном из временного файла, создаваемого `monitoring/prometheus/entrypoint.sh`; Grafana/Prometheus привязаны к `127.0.0.1` (`MONITORING_BIND`), backend не публикует порты наружу. В online-demo override пароль Grafana обязателен (`:?`).
+- `backend/app/logging_redaction.py` дополнительно редактирует `X-Demo-Access-Code`, `X-Monitoring-Token`, `demo_access_code`, `monitoring_api_token`, `grafana_admin_password`.
+
+### AUD-07 — единая анонимная идентификация Academy для AI Partner и переводчика
+
+- Вторая система аккаунтов не создавалась. Web/Mobile `AgentSession` получает `identityProvider: ensureAcademySession` и использует тот же `client_id` и credential Academy; общий API-клиент отправляет `X-Academy-Credential` на `/api/academy/*` и `/api/agent/*`. При смене идентификатора старые локальные `conversation_id`/transcript/pending очищаются и не присваиваются новому агенту.
+- Backend: `POST /api/agent/chat` при наличии `client_id` (и `conversation_id`) требует валидный credential именно этого `client_id`; `POST /api/agent/confirm` всегда требует credential. Подмена `client_id` с чужим credential → `401`; чужой диалог/подтверждение → `404`/`401`. Сохранённые переводы, история диалогов, память, pending actions и подтверждение сохранения защищены. Старые записи без credential недоступны; локальный `admin_cli issue` выдаёт credential для того же профиля без потери данных. Публичный stateless `/api/agent/chat` без `client_id`, `/api/translate*` и `/api/ai/generate` остаются доступны без credential, но ограничены по IP/ресурсам и не работают с приватными данными.
+- Rate limiting AI-запросов использует подтверждённый `client_id` (лимит пользователя) и дополнительный публичный IP-лимит; смена `client_id` без credential отклоняется, регистрация новых профилей ограничена.
+- Контракты: новые заголовки `X-Academy-Credential` на `/api/agent/*`, `X-Demo-Access-Code` (при `DEMO_ACCESS_CODE`), без изменения тел ответов; клиентский `SaltTalkClientOptions` получил `demoAccessCode`.
+
+### Режим ONLINE_DEMO
+
+- Пример без секретов: `deploy/online-demo.env.example` (placeholders `CHANGE_ME...` намеренно отклоняются при запуске до замены). Override: `docker-compose.online-demo.yml` (`SALTALK_MODE=online_demo`, TLS Nginx, обязательный пароль Grafana).
+- Используется отдельная SQLite `/data/salttalk-demo.sqlite3`, Mock Provider, пригласительный код `DEMO_ACCESS_CODE` (middleware `/api/*`, `403` без/с неверным `X-Demo-Access-Code`), HTTPS-проверка `/api/*` при `REQUIRE_HTTPS=true` (доверенный `X-Forwarded-Proto`), ограниченные лимиты, monitoring token и отключённый `simulate`.
+- Локальный режим (`SALTALK_MODE=local` по умолчанию) сохраняет прежний рабочий процесс разработки: пустой monitoring token допустим, `GRAFANA_ADMIN_PASSWORD=admin` допустим только локально, `REQUIRE_HTTPS=false`.
+
+### Проверки этапа 6.2.5
+
+- Backend: `pytest` — **309 passed** (добавлены `test_online_security.py`: 17 тестов AUD-05/06/07, ONLINE_DEMO, мониторинга, proxy headers, WebSocket/комнат, приватных AI-данных и статических конфигураций).
+- API-клиент: `npm run test:client` — **40 passed** (2 новых теста: заголовки credential/demo code и переиспользование Academy identity в `AgentSession`).
+- `npm run typecheck`, `npm run build:web`, `npm run export:web -w @salttalk/mobile` — успешно.
+- Headless Chrome E2E (две независимые Web-сессии) на временной БД: полный онбординг и обязательный trial, переводчик, AI Partner с отменой, shared Academy credential, подтверждением сохранения и историей, термин/карточка, урок, миссия, проверка уровня, VS BOT, полный 5-раундовый PvP через UI обоих игроков с переподключением/refresh, XP/рейтинг/история/лидерборд; повторный вход.
+- Expo Web smoke: единая Academy-идентификация в AI Partner, подтверждение сохранения перевода и история переводов; typecheck/export Mobile — PASS. Нативный iOS/Android не проверялся.
+- `docker compose config --quiet` и online-demo override — PASS; Docker daemon/nginx в окружении недоступны, live D-04 остаётся NOT VERIFIED.
+- Основная `backend/data/salttalk.sqlite3` не изменялась; временная копия 7→11 и `integrity_check=ok` подтверждены.
+
+---
+
 ## Известные ограничения
 
-- Нет регистрации/аутентификации пользователей: анонимный `client_id` изолирует записи и
-  подтверждения, но не является полноценной аутентификацией. SQLite хранит только явно
-  сохранённые переводы, диалоги и pending actions; пароли/API-ключи не хранятся.
+- Единая анонимная аутентификация Academy по credential (секрет хранится как scrypt-хеш)
+  распространена на приватные данные AI Partner и переводчика; `client_id` сам по себе
+  по-прежнему не является секретом. Публичные stateless endpoints (`/api/translate*`,
+  `/api/ai/generate`, agent-chat без `client_id`) остаются анонимными и ограничены лимитами.
+  SQLite хранит только явно сохранённые переводы, диалоги и pending actions; пароли/API-ключи
+  не хранятся.
 - Реальный AI-провайдер остаётся необязательным и не проверен живым вызовом с ключом; без
   ключа используется mock из локальных заготовок (4 шаблона + fallback), всегда с
   `is_mock: true`. Tool calling OpenAI-совместимого адаптера проверен только через
@@ -1443,17 +1656,18 @@ npm run export:android -w @salttalk/mobile
   следующий запрос в тот же `conversation_id` продолжает корректную историю.
 - Общий таймаут API-клиента 15 секунд не менялся; для `agentChat`/`agentConfirm` используется
   отдельный таймаут 50 секунд (не меньше 45 с).
-- В Web и Mobile хранятся только анонимные id, локальный transcript и pending confirmation;
-  очистка localStorage/AsyncStorage теряет локальный transcript и устаревший pending (backend
-  остаётся источником истины по сохранённым переводам). `client_id` по-прежнему не
-  аутентификация.
+- В Web и Mobile хранятся только анонимные id Academy, локальный transcript и pending
+  confirmation; credential Academy хранится в общем хранилище приложения. Очистка
+  localStorage/AsyncStorage теряет локальный transcript и устаревший pending (backend остаётся
+  источником истины по сохранённым переводам).
 - Native-приложение не проверялось на iOS/Android симуляторе или физическом устройстве в
   рамках этого запуска; проверены typecheck, Expo web export и E2E на Expo web.
 - Копирование в web зависит от разрешений Clipboard API; предусмотрен fallback через
   `document.execCommand('copy')`. В headless Chrome копирование проверено успешно.
 - Ограничения длины: текст перевода — 10 000 символов, AI-запрос — 1 000 символов.
-- Нет стриминга AI-ответа и отмены запроса; общий таймаут API-клиента — 15 секунд, для
-  `agentChat`/`agentConfirm` — отдельный 50-секундный таймаут.
+- Нет стриминга AI-ответа; отмена запроса реализована через `AbortSignal`/`AbortController`.
+  Общий таймаут API-клиента — 15 секунд, для `agentChat`/`agentConfirm` — отдельный
+  50-секундный таймаут.
 
 ---
 

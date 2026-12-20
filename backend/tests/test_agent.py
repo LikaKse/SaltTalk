@@ -28,6 +28,7 @@ from app.config import (
 )
 from app.main import create_app
 from app.salt import decode_salty, encode_salty
+from conftest import AuthAutoTestClient
 
 
 class ScriptedProvider(ToolCallingProvider):
@@ -122,14 +123,14 @@ def chat(
     payload: dict[str, Any] = {"message": message}
     if history is not None:
         payload["history"] = history
-    with TestClient(app) as client:
+    with AuthAutoTestClient(app) as client:
         return client.post("/api/agent/chat", json=payload)
 
 
 @pytest.fixture
 def mock_client() -> TestClient:
     settings = Settings(ai_provider="mock", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
-    with TestClient(create_app(settings=settings)) as client:
+    with AuthAutoTestClient(create_app(settings=settings)) as client:
         yield client
 
 
@@ -788,7 +789,7 @@ def test_non_read_only_tool_is_refused_in_m2() -> None:
 
 def test_agent_openai_without_key_returns_503_not_mock() -> None:
     settings = Settings(ai_provider="openai", openai_api_key=None, cache_enabled=False, user_rate_limit_requests=0)
-    with TestClient(create_app(settings=settings)) as client:
+    with AuthAutoTestClient(create_app(settings=settings)) as client:
         response = client.post(
             "/api/agent/chat",
             json={"message": "Переведи «мама» на солёный язык"},

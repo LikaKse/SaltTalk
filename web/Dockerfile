@@ -24,7 +24,9 @@ COPY web ./web
 
 # Пустое значение = same-origin через reverse proxy (Nginx).
 ARG VITE_API_URL=
-ENV VITE_API_URL=${VITE_API_URL}
+ARG VITE_DEMO_ACCESS_CODE=
+ENV VITE_API_URL=${VITE_API_URL} \
+    VITE_DEMO_ACCESS_CODE=${VITE_DEMO_ACCESS_CODE}
 
 RUN npm run build -w @salttalk/contracts \
     && npm run build -w @salttalk/api-client \

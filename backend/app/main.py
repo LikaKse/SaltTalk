@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
+from .academy import (
+    AcademyConflictError,
+    AcademyLockedError,
+    AcademyNotFoundError,
+    AcademyQuotaExceededError,
+    AcademyService,
+    AcademyValidationError,
+    BotArenaEngine,
+    PvpManager,
+)
 from .agent import (
     AGENT_SYSTEM_PROMPT,
     AgentContinuationError,
@@ -36,7 +48,15 @@ from .ai import (
     build_tool_calling_provider,
     resolve_generate_route,
 )
-from .config import APP_VERSION, Settings, load_settings
+from .config import (
+    APP_MODE_ONLINE_DEMO,
+    APP_VERSION,
+    Settings,
+    is_test_environment,
+    load_settings,
+)
+from .logging_redaction import install_log_redaction
+from .network import request_is_https, resolve_client_ip
 from .monitoring import (
     AgentObserver,
     AlertService,
@@ -64,6 +84,19 @@ from .reliability import (
 )
 from .salt import decode_salty, encode_salty
 from .schemas import (
+    ANONYMOUS_ID_PATTERN,
+    AcademyAnswerRequest,
+    AcademyBotAnswerRequest,
+    AcademyBotMatchCreateRequest,
+    AcademyBotNextRequest,
+    AcademyCardStatusRequest,
+    AcademyLevelCheckRequest,
+    AcademyMissionRequest,
+    AcademyOnboardingRequest,
+    AcademyProfileRequest,
+    AcademyPvpTicketRequest,
+    AcademyRegisterRequest,
+    AcademyResetRequest,
     AgentChatRequest,
     AgentChatResponse,
     AgentConfirmRequest,
@@ -130,6 +163,64 @@ def _detail_text(exc: HTTPException) -> str:
     return str(detail)
 
 
+class AgentRequestCancelled(Exception):
+    """Клиент отключился / отменил AI-запрос до получения ответа."""
+
+
+async def _await_with_request_disconnect(request: Request, awaitable: Any) -> Any:
+    """Выполняет корутину, отменяя её при http.disconnect клиента.
+
+    Гонка завершения и отмены разрешается в пользу уже завершённой операции:
+    если результат готов, он учитывается в телеметрии и бюджете как фактический.
+    """
+    task = asyncio.create_task(awaitable)
+
+    async def watch_disconnect() -> bool:
+        try:
+            while True:
+                message = await request.receive()
+                if message.get("type") == "http.disconnect":
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {task, watcher}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                return task.result()
+            if watcher in done:
+                disconnected = False
+                if not watcher.cancelled():
+                    try:
+                        disconnected = bool(watcher.result())
+                    except Exception:  # noqa: BLE001
+                        disconnected = False
+                if disconnected:
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:  # noqa: BLE001
+                        pass
+                    raise AgentRequestCancelled()
+                return await task
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except BaseException:  # noqa: BLE001
+            pass
+        raise
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
 def create_app(
     settings: Settings | None = None,
     provider: AIProvider | None = None,
@@ -149,9 +240,17 @@ def create_app(
 
     database = Database(resolved_settings.database_path)
     storage = SQLiteStorage(database)
+    academy_service = AcademyService(database, settings=resolved_settings)
+    bot_arena = BotArenaEngine(database, academy_service)
     retriever = KnowledgeRetriever(resolved_settings.knowledge_dir)
     metrics = Metrics()
     limits = LimitsService(database, resolved_settings, metrics=metrics)
+    pvp_manager = PvpManager(
+        academy_service,
+        max_message_bytes=resolved_settings.academy_ws_max_message_bytes,
+        settings=resolved_settings,
+        limits=limits,
+    )
     cache = ResponseCache(database, resolved_settings)
     concurrency = ConcurrencyLimiter(
         max_concurrent=resolved_settings.ai_max_concurrency,
@@ -210,9 +309,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         scheduler.start()
+        pvp_manager.start()
         try:
             yield
         finally:
+            await pvp_manager.shutdown()
             await scheduler.stop()
 
     app = FastAPI(
@@ -226,6 +327,7 @@ def create_app(
         ),
         lifespan=lifespan,
     )
+    install_log_redaction()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(resolved_settings.cors_origins),
@@ -254,11 +356,44 @@ def create_app(
                     status=str(status_code),
                 ).observe(time.perf_counter() - started)
 
+    @app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next: Any):
+        path = request.url.path
+        if path.startswith("/api/") and request.method != "OPTIONS":
+            if (
+                resolved_settings.mode == APP_MODE_ONLINE_DEMO
+                and resolved_settings.require_https
+                and not request_is_https(
+                    request.client.host if request.client else None,
+                    request.headers,
+                    request.url.scheme,
+                    resolved_settings.trusted_proxy_cidrs,
+                )
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Требуется HTTPS/WSS-соединение."},
+                )
+            expected_code = resolved_settings.demo_access_code
+            if expected_code:
+                supplied_code = request.headers.get("x-demo-access-code", "").strip()
+                if not supplied_code or not secrets.compare_digest(
+                    supplied_code, expected_code
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Требуется код доступа демонстрации."},
+                    )
+        return await call_next(request)
+
     app.state.settings = resolved_settings
     app.state.ai_provider = ai_provider
     app.state.agent_provider = resolved_agent_provider
     app.state.tool_registry = tool_registry
     app.state.storage = storage
+    app.state.academy_service = academy_service
+    app.state.bot_arena = bot_arena
+    app.state.pvp_manager = pvp_manager
     app.state.retriever = retriever
     app.state.pending_service = pending_service
     app.state.agent_service = agent_service
@@ -348,11 +483,41 @@ def create_app(
             context.last_error_type or error_type,
         )
 
+    def _client_ip(request_or_websocket: Any) -> str:
+        client = getattr(request_or_websocket, "client", None)
+        host = getattr(client, "host", None) if client is not None else None
+        headers = getattr(request_or_websocket, "headers", None)
+        return resolve_client_ip(
+            host,
+            headers,
+            resolved_settings.trusted_proxy_cidrs,
+        )
+
+    def _rate_limit_http_exception(decision: Any) -> HTTPException:
+        metrics.rate_limit_rejections_total.inc()
+        exc = RateLimitExceededError(
+            limit=decision.limit,
+            window_seconds=decision.window_seconds,
+            retry_after_seconds=decision.retry_after_seconds,
+        )
+        return HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={
+                "Retry-After": str(max(1, int(decision.retry_after_seconds))),
+            },
+        )
+
+    def _enforce_limit_decision(decision: Any) -> None:
+        if not decision.allowed:
+            raise _rate_limit_http_exception(decision)
+
     def enforce_request_limits(
         context: TelemetryContext,
         *,
         operation: str,
         user_key: str | None,
+        ip_key: str | None = None,
     ) -> None:
         try:
             limits.assert_budget_available()
@@ -383,25 +548,41 @@ def create_app(
             )
             raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
         if not decision.allowed:
-            metrics.rate_limit_rejections_total.inc()
-            exc = RateLimitExceededError(
-                limit=decision.limit,
-                window_seconds=decision.window_seconds,
-                retry_after_seconds=decision.retry_after_seconds,
-            )
             telemetry.record_error(
                 context,
                 stage="rate_limit",
                 error_type="rate_limit_exceeded",
                 operation=operation,
             )
-            raise HTTPException(
-                status_code=429,
-                detail=str(exc),
-                headers={
-                    "Retry-After": str(max(1, int(decision.retry_after_seconds))),
-                },
-            )
+            raise _rate_limit_http_exception(decision)
+        if ip_key:
+            try:
+                ip_decision = limits.consume_public_request(ip_key)
+            except ReliabilityError as exc:
+                telemetry.record_error(
+                    context,
+                    stage="rate_limit",
+                    error_type="unexpected_error",
+                    operation=operation,
+                )
+                raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+            if not ip_decision.allowed:
+                telemetry.record_error(
+                    context,
+                    stage="rate_limit",
+                    error_type="rate_limit_exceeded",
+                    operation=operation,
+                )
+                raise _rate_limit_http_exception(ip_decision)
+
+    def enforce_academy_mutation_limit(client_id: str, operation: str) -> None:
+        del operation  # операция не попадает в ключ лимита
+        try:
+            decision = limits.consume_academy_mutation(client_id)
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        if not decision.allowed:
+            raise _rate_limit_http_exception(decision)
 
     def record_queue_error(
         context: TelemetryContext,
@@ -432,8 +613,340 @@ def create_app(
             ai=ai_status,
         )
 
+    def _academy_error(exc: Exception) -> HTTPException:
+        if isinstance(exc, AcademyNotFoundError):
+            return HTTPException(status_code=404, detail=str(exc))
+        if isinstance(exc, AcademyValidationError):
+            return HTTPException(status_code=422, detail=str(exc))
+        if isinstance(exc, AcademyLockedError):
+            return HTTPException(status_code=403, detail=str(exc))
+        if isinstance(exc, AcademyConflictError):
+            return HTTPException(status_code=409, detail=str(exc))
+        if isinstance(exc, AcademyQuotaExceededError):
+            return HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": "60"},
+            )
+        return HTTPException(status_code=503, detail="Ошибка хранилища.")
+
+    def _academy_credential(request: Request) -> str:
+        credential = request.headers.get("x-academy-credential", "").strip()
+        if not credential:
+            authorization = request.headers.get("authorization", "")
+            if authorization.lower().startswith("bearer "):
+                credential = authorization[7:].strip()
+        return credential
+
+    def _require_academy_auth(request: Request, client_id: str) -> None:
+        try:
+            decision = limits.consume_auth_attempt(_client_ip(request))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        _enforce_limit_decision(decision)
+        credential = _academy_credential(request)
+        try:
+            valid = bool(
+                credential
+                and academy_service.verify_credential(client_id, credential)
+            )
+        except StorageError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        if not valid:
+            raise HTTPException(
+                status_code=401,
+                detail="Требуется подтверждение владения профилем.",
+            )
+
+    @app.post("/api/academy/agents", tags=["academy"])
+    async def academy_register(request: Request, payload: AcademyRegisterRequest) -> dict[str, Any]:
+        try:
+            decision = limits.consume_registration(_client_ip(request))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        _enforce_limit_decision(decision)
+        try:
+            return academy_service.create_agent(payload.client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/pvp/ticket", tags=["academy"])
+    async def academy_pvp_ticket(request: Request, payload: AcademyPvpTicketRequest) -> dict[str, Any]:
+        ip_key = _client_ip(request)
+        try:
+            _enforce_limit_decision(limits.consume_pvp_ticket_ip(ip_key))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        _require_academy_auth(request, payload.client_id)
+        try:
+            _enforce_limit_decision(limits.consume_pvp_ticket_profile(payload.client_id))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
+        try:
+            return academy_service.issue_pvp_ticket(payload.client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.websocket("/api/academy/pvp/ws/{client_id}")
+    async def academy_pvp_ws(websocket: WebSocket, client_id: str) -> None:
+        client_host = websocket.client.host if websocket.client else None
+        if (
+            resolved_settings.mode == APP_MODE_ONLINE_DEMO
+            and resolved_settings.require_https
+            and not request_is_https(
+                client_host,
+                websocket.headers,
+                websocket.url.scheme,
+                resolved_settings.trusted_proxy_cidrs,
+            )
+        ):
+            await websocket.accept()
+            await websocket.close(code=1008)
+            return
+        await pvp_manager.handle_websocket(
+            websocket,
+            client_id,
+            client_ip=_client_ip(websocket),
+        )
+
+    @app.get("/api/academy/content", tags=["academy"])
+    async def academy_content() -> dict[str, Any]:
+        return academy_service.get_content()
+
+    @app.get("/api/academy/profile/{client_id}", tags=["academy"])
+    async def academy_profile(
+        request: Request,
+        client_id: str = Path(
+            ...,
+            min_length=1,
+            max_length=128,
+            pattern=ANONYMOUS_ID_PATTERN,
+        ),
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, client_id)
+        try:
+            return academy_service.get_profile(client_id)
+        except Exception as exc:  # noqa: BLE001 - доменные ошибки преобразуются в HTTP
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/profile", tags=["academy"])
+    async def academy_update_profile(request: Request, payload: AcademyProfileRequest) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "profile_update")
+        try:
+            return academy_service.update_nickname(payload.client_id, payload.nickname)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/terms/{term_id}/study", tags=["academy"])
+    async def academy_study_term(
+        request: Request,
+        term_id: str,
+        payload: AcademyAnswerRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "term_study")
+        try:
+            return academy_service.study_term(
+                payload.client_id, term_id, option_id=payload.option_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/terms/{term_id}/status", tags=["academy"])
+    async def academy_card_status(
+        request: Request,
+        term_id: str,
+        payload: AcademyCardStatusRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "card_status")
+        try:
+            return academy_service.set_card_status(
+                payload.client_id, term_id, payload.status
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/lessons/{lesson_id}/complete", tags=["academy"])
+    async def academy_complete_lesson(
+        request: Request,
+        lesson_id: str,
+        payload: AcademyAnswerRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "lesson_complete")
+        try:
+            return academy_service.complete_lesson(
+                payload.client_id, lesson_id, option_id=payload.option_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/onboarding", tags=["academy"])
+    async def academy_onboarding(
+        request: Request,
+        payload: AcademyOnboardingRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "onboarding")
+        try:
+            return academy_service.update_onboarding(
+                payload.client_id,
+                payload.action,
+                step=payload.step,
+                answer=payload.answer,
+                option_id=payload.option_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/levels/{level}/test", tags=["academy"])
+    async def academy_level_check(
+        request: Request,
+        level: int,
+        payload: AcademyLevelCheckRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "level_check")
+        try:
+            return academy_service.submit_level_check(
+                payload.client_id, level, option_id=payload.option_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/missions/{mission_id}/complete", tags=["academy"])
+    async def academy_complete_mission(
+        request: Request,
+        mission_id: str,
+        payload: AcademyMissionRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "mission_complete")
+        try:
+            return academy_service.complete_mission(
+                payload.client_id,
+                mission_id,
+                option_id=payload.option_id,
+                selected_option_ids=payload.option_ids,
+                text=payload.text,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/arena/matches", tags=["academy"])
+    async def academy_create_bot_match(
+        request: Request,
+        payload: AcademyBotMatchCreateRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "bot_match_create")
+        try:
+            return bot_arena.create_match(
+                payload.client_id,
+                payload.mode,
+                payload.difficulty,
+                trial=payload.trial,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.get("/api/academy/arena/matches/{match_id}", tags=["academy"])
+    async def academy_get_bot_match(
+        request: Request,
+        match_id: str,
+        client_id: str = Query(
+            ...,
+            min_length=1,
+            max_length=128,
+            pattern=ANONYMOUS_ID_PATTERN,
+        ),
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, client_id)
+        try:
+            return bot_arena.get_match(match_id, client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/arena/matches/{match_id}/answer", tags=["academy"])
+    async def academy_answer_bot_match(
+        request: Request,
+        match_id: str,
+        payload: AcademyBotAnswerRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "bot_match_answer")
+        try:
+            return bot_arena.answer(match_id, payload.client_id, payload.round_index, payload.answer)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/arena/matches/{match_id}/next", tags=["academy"])
+    async def academy_next_bot_round(
+        request: Request,
+        match_id: str,
+        payload: AcademyBotNextRequest,
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "bot_match_next")
+        try:
+            return bot_arena.next_round(match_id, payload.client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.get("/api/academy/review/{client_id}", tags=["academy"])
+    async def academy_review(
+        request: Request,
+        client_id: str = Path(
+            ...,
+            min_length=1,
+            max_length=128,
+            pattern=ANONYMOUS_ID_PATTERN,
+        ),
+    ) -> dict[str, Any]:
+        _require_academy_auth(request, client_id)
+        try:
+            return academy_service.get_review(client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.get("/api/academy/leaderboard/{client_id}", tags=["academy"])
+    async def academy_leaderboard(
+        request: Request,
+        client_id: str = Path(
+            ...,
+            min_length=1,
+            max_length=128,
+            pattern=ANONYMOUS_ID_PATTERN,
+        ),
+    ) -> dict[str, Any]:
+        credential = _academy_credential(request)
+        identify_current = bool(
+            credential and academy_service.verify_credential(client_id, credential)
+        )
+        try:
+            return academy_service.get_leaderboard(
+                client_id, identify_current=identify_current
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
+    @app.post("/api/academy/reset", tags=["academy"])
+    async def academy_reset(request: Request, payload: AcademyResetRequest) -> dict[str, Any]:
+        _require_academy_auth(request, payload.client_id)
+        enforce_academy_mutation_limit(payload.client_id, "reset")
+        try:
+            return academy_service.reset_progress(payload.client_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _academy_error(exc) from exc
+
     @app.post("/api/translate", response_model=TranslateResponse, tags=["translate"])
-    async def translate_to_salty(payload: TranslateRequest) -> TranslateResponse:
+    async def translate_to_salty(request: Request, payload: TranslateRequest) -> TranslateResponse:
+        try:
+            _enforce_limit_decision(limits.consume_public_request(_client_ip(request)))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
         return TranslateResponse(
             text=payload.text,
             translated=encode_salty(payload.text),
@@ -441,7 +954,11 @@ def create_app(
         )
 
     @app.post("/api/translate/decode", response_model=TranslateResponse, tags=["translate"])
-    async def translate_from_salty(payload: TranslateRequest) -> TranslateResponse:
+    async def translate_from_salty(request: Request, payload: TranslateRequest) -> TranslateResponse:
+        try:
+            _enforce_limit_decision(limits.consume_public_request(_client_ip(request)))
+        except ReliabilityError as exc:
+            raise HTTPException(status_code=503, detail="Ошибка хранилища.") from exc
         return TranslateResponse(
             text=payload.text,
             translated=decode_salty(payload.text),
@@ -449,7 +966,7 @@ def create_app(
         )
 
     @app.post("/api/ai/generate", response_model=AiGenerateResponse, tags=["ai"])
-    async def generate_ai_phrase(payload: AiGenerateRequest) -> AiGenerateResponse:
+    async def generate_ai_phrase(request: Request, payload: AiGenerateRequest) -> AiGenerateResponse:
         context = telemetry.start_context("ai_generate")
         started = time.perf_counter()
         request_status = "error"
@@ -457,11 +974,12 @@ def create_app(
         error_stage: str | None = None
         error_type: str | None = None
         try:
+            ip_key = _client_ip(request)
             try:
                 enforce_request_limits(
                     context,
                     operation="ai_generate",
-                    user_key="anonymous",
+                    user_key=f"ip:{ip_key}",
                 )
             except HTTPException as exc:
                 http_status = exc.status_code
@@ -633,7 +1151,7 @@ def create_app(
             )
 
     @app.post("/api/agent/chat", response_model=AgentChatResponse, tags=["agent"])
-    async def agent_chat(payload: AgentChatRequest) -> AgentChatResponse:
+    async def agent_chat(request: Request, payload: AgentChatRequest) -> AgentChatResponse:
         context = telemetry.start_context("agent_chat")
         started = time.perf_counter()
         request_status = "error"
@@ -641,19 +1159,42 @@ def create_app(
         error_stage: str | None = None
         error_type: str | None = None
         try:
+            ip_key = _client_ip(request)
             try:
+                if payload.client_id is not None:
+                    _require_academy_auth(request, payload.client_id)
                 enforce_request_limits(
                     context,
                     operation="agent_chat",
-                    user_key=payload.client_id,
+                    user_key=payload.client_id or f"ip:{ip_key}",
+                    ip_key=ip_key if payload.client_id is not None else None,
                 )
-                result = await agent_service.chat(
-                    message=payload.message,
-                    history=payload.history,
-                    client_id=payload.client_id,
-                    conversation_id=payload.conversation_id,
-                    telemetry_context=context,
+                result = await _await_with_request_disconnect(
+                    request,
+                    agent_service.chat(
+                        message=payload.message,
+                        history=payload.history,
+                        client_id=payload.client_id,
+                        conversation_id=payload.conversation_id,
+                        telemetry_context=context,
+                    ),
                 )
+            except AgentRequestCancelled:
+                http_status = 499
+                request_status = "cancelled"
+                error_stage = "http"
+                error_type = "request_cancelled"
+                if context.last_error_type != "request_cancelled":
+                    telemetry.record_error(
+                        context,
+                        stage="http",
+                        error_type="request_cancelled",
+                        operation="agent_chat",
+                    )
+                raise HTTPException(
+                    status_code=499,
+                    detail="Генерация остановлена пользователем.",
+                ) from None
             except HTTPException as exc:
                 http_status = exc.status_code
                 error_stage = context.last_error_stage
@@ -753,7 +1294,7 @@ def create_app(
             )
 
     @app.post("/api/agent/confirm", response_model=AgentChatResponse, tags=["agent"])
-    async def agent_confirm(payload: AgentConfirmRequest) -> AgentChatResponse:
+    async def agent_confirm(request: Request, payload: AgentConfirmRequest) -> AgentChatResponse:
         context = telemetry.start_context("agent_confirm")
         started = time.perf_counter()
         request_status = "error"
@@ -761,19 +1302,41 @@ def create_app(
         error_stage: str | None = None
         error_type: str | None = None
         try:
+            ip_key = _client_ip(request)
             try:
+                _require_academy_auth(request, payload.client_id)
                 enforce_request_limits(
                     context,
                     operation="agent_confirm",
                     user_key=payload.client_id,
+                    ip_key=ip_key,
                 )
-                result = await agent_service.confirm(
-                    confirmation_id=payload.confirmation_id,
-                    client_id=payload.client_id,
-                    approved=payload.approved,
-                    conversation_id=payload.conversation_id,
-                    telemetry_context=context,
+                result = await _await_with_request_disconnect(
+                    request,
+                    agent_service.confirm(
+                        confirmation_id=payload.confirmation_id,
+                        client_id=payload.client_id,
+                        approved=payload.approved,
+                        conversation_id=payload.conversation_id,
+                        telemetry_context=context,
+                    ),
                 )
+            except AgentRequestCancelled:
+                http_status = 499
+                request_status = "cancelled"
+                error_stage = "http"
+                error_type = "request_cancelled"
+                if context.last_error_type != "request_cancelled":
+                    telemetry.record_error(
+                        context,
+                        stage="http",
+                        error_type="request_cancelled",
+                        operation="agent_confirm",
+                    )
+                raise HTTPException(
+                    status_code=499,
+                    detail="Генерация остановлена пользователем.",
+                ) from None
             except HTTPException as exc:
                 http_status = exc.status_code
                 error_stage = context.last_error_stage
@@ -888,4 +1451,16 @@ def create_app(
     return app
 
 
-app = create_app()
+if is_test_environment():
+    # При импорте модулей на этапе pytest collection не открываем пользовательскую SQLite.
+    app = create_app(
+        settings=Settings(
+            ai_provider="mock",
+            openai_api_key=None,
+            cache_enabled=False,
+            user_rate_limit_requests=0,
+            monitoring_scheduler_enabled=False,
+        )
+    )
+else:
+    app = create_app()

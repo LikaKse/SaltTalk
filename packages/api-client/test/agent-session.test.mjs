@@ -70,7 +70,7 @@ function setup({ handler, storage = new MemoryStorage(), now = () => 1_000_000_0
   const fetchImpl = async (url, init) => {
     const body = init?.body ? JSON.parse(init.body) : undefined;
     calls.push({ url, method: init?.method, body, init });
-    return handler({ url, body, calls });
+    return handler({ url, body, calls, init });
   };
   const client = createSaltTalkClient({
     baseUrl: 'http://api.test:8000',
@@ -605,4 +605,113 @@ test('session survives storage failures and invalid stored values', async () => 
   assert.ok(session.getState().clientId);
   await session.sendMessage('Привет');
   assert.equal(session.getState().messages.length, 2);
+});
+
+
+test('cancelRequest aborts active request, preserves message and ignores late response', async () => {
+  let resolveLate;
+  const { session, storage, calls } = setup({
+    handler: ({ init }) => {
+      if (calls.length === 1) {
+        return new Promise((resolve) => {
+          resolveLate = resolve;
+          init.signal.addEventListener('abort', () => {
+            // Намеренно не завершаем fetch по abort: проверяем, что поздний ответ
+            // всё равно не попадёт в чат.
+          }, { once: true });
+        });
+      }
+      return jsonResponse(makeResponse({ message: 'Второй ответ', conversation_id: 'conv-1' }));
+    },
+  });
+  await session.hydrate();
+  const first = session.sendMessage('Первый запрос');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(session.getState().sending, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.signal.aborted, false);
+
+  assert.equal(session.cancelRequest(), true);
+  assert.equal(session.cancelRequest(), false);
+  const cancelled = session.getState();
+  assert.equal(cancelled.sending, false);
+  assert.equal(cancelled.error, null);
+  assert.equal(cancelled.notice, 'Генерация остановлена');
+  assert.equal(cancelled.messages.length, 1);
+  assert.equal(cancelled.messages[0].kind, 'user');
+  assert.equal(cancelled.messages[0].text, 'Первый запрос');
+  assert.equal(calls[0].init.signal.aborted, true);
+  assert.equal(JSON.parse(storage.getItem(AGENT_STORAGE_KEYS.transcript)).length, 1);
+
+  // Можно сразу отправить новый запрос, не дожидаясь завершения старого fetch.
+  const second = await session.sendMessage('Второй запрос');
+  assert.equal(second.message, 'Второй ответ');
+  assert.equal(session.getState().notice, null);
+  assert.equal(session.getState().messages.length, 3);
+
+  // Поздний результат отменённого запроса игнорируется.
+  resolveLate(jsonResponse(makeResponse({ message: 'Поздний ответ', conversation_id: 'conv-late' })));
+  assert.equal(await first, null);
+  const finalState = session.getState();
+  assert.equal(finalState.sending, false);
+  assert.equal(finalState.notice, null);
+  assert.equal(finalState.messages.length, 3);
+  assert.equal(finalState.messages.filter((item) => item.kind === 'assistant').length, 1);
+  assert.equal(finalState.messages[2].response.message, 'Второй ответ');
+});
+
+test('cancelRequest before HTTP start prevents request and keeps user message', async () => {
+  const { session, calls } = setup({
+    handler: () => jsonResponse(makeResponse({ message: 'Не должно выполниться' })),
+  });
+  const pending = session.sendMessage('Ранний запрос');
+  // sendMessage уже создал активную попытку, но hydrate ещё не завершился.
+  assert.equal(session.cancelRequest(), true);
+  assert.equal(session.cancelRequest(), false);
+  assert.equal(await pending, null);
+  assert.equal(calls.length, 0);
+  const state = session.getState();
+  assert.equal(state.sending, false);
+  assert.equal(state.error, null);
+  assert.equal(state.notice, 'Генерация остановлена');
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.messages[0].text, 'Ранний запрос');
+});
+
+test('completion wins race with late cancelRequest without error or notice', async () => {
+  const { session } = setup({
+    handler: () => jsonResponse(makeResponse({ message: 'Успел завершиться', conversation_id: 'conv-1' })),
+  });
+  const response = await session.sendMessage('Гонка');
+  assert.equal(response.message, 'Успел завершиться');
+  assert.equal(session.cancelRequest(), false);
+  const state = session.getState();
+  assert.equal(state.sending, false);
+  assert.equal(state.error, null);
+  assert.equal(state.notice, null);
+  assert.equal(state.messages.length, 2);
+  assert.equal(state.messages[1].response.message, 'Успел завершиться');
+});
+
+test('cancelRequest in one session does not cancel another session', async () => {
+  let resolveSlow;
+  const first = setup({
+    handler: ({ init }) =>
+      new Promise((resolve) => {
+        resolveSlow = resolve;
+        init.signal.addEventListener('abort', () => {}, { once: true });
+      }),
+  });
+  const second = setup({
+    handler: () => jsonResponse(makeResponse({ message: 'Второй пользователь', conversation_id: 'conv-2' })),
+  });
+  const slow = first.session.sendMessage('Медленный');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const fast = await second.session.sendMessage('Быстрый');
+  assert.equal(fast.message, 'Второй пользователь');
+  assert.equal(first.session.cancelRequest(), true);
+  resolveSlow(jsonResponse(makeResponse({ message: 'Поздно', conversation_id: 'conv-1' })));
+  assert.equal(await slow, null);
+  assert.equal(second.session.getState().messages.length, 2);
+  assert.equal(second.session.getState().notice, null);
 });

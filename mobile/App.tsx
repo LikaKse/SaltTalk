@@ -24,6 +24,7 @@ import type {
 } from '@salttalk/contracts';
 
 import { api } from './src/api';
+import { AcademyPanel } from './src/AcademyPanel';
 import { AgentPanel } from './src/AgentPanel';
 import { Mascot } from './src/Mascot';
 import { colors, radii } from './src/theme';
@@ -120,6 +121,7 @@ export default function App() {
 
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
   const [agentY, setAgentY] = useState(0);
+  const [academyY, setAcademyY] = useState(0);
 
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const translateInputRef = useRef<TextInputInstance>(null);
@@ -333,7 +335,7 @@ export default function App() {
                 </View>
                 <View style={styles.brandCopy}>
                   <Text style={styles.title}>SaltTalk</Text>
-                  <Text style={styles.brandSubtitle}>Word Hacking Playground</Text>
+                  <Text style={styles.brandSubtitle}>Секретная сеть</Text>
                 </View>
               </View>
 
@@ -375,6 +377,24 @@ export default function App() {
                     <Text style={styles.navIndex}>02</Text>
                     <Text style={styles.navChipLavenderText}>AI-помощник</Text>
                   </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Перейти к Академии"
+                    onPress={() =>
+                      scrollRef.current?.scrollTo({
+                        y: Math.max(0, academyY - 12),
+                        animated: true,
+                      })
+                    }
+                    style={({ pressed }) => [
+                      styles.navChip,
+                      styles.navChipAcademy,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.navIndex}>03</Text>
+                    <Text style={styles.navChipAcademyText}>Академия</Text>
+                  </Pressable>
                 </View>
               </View>
 
@@ -384,7 +404,7 @@ export default function App() {
               </View>
 
               <View style={styles.hero}>
-                <Text style={styles.kicker}>👾 KIDS CODING LAB</Text>
+                <Text style={styles.kicker}>🛰 СЕКРЕТНАЯ СЕТЬ</Text>
                 <Text style={styles.headline}>Привет, юный хакер! 👾</Text>
                 <Text style={styles.heroLead}>Готов взломать скучные слова?</Text>
                 <Text style={styles.heroText}>
@@ -397,11 +417,15 @@ export default function App() {
                 </View>
                 <View style={styles.heroConsole}>
                   <Text style={styles.heroConsolePrompt}>
-                    salt@lab:~$ <Text style={styles.heroConsoleCyan}>start hacking words</Text>
+                    salt@lab:~$ <Text style={styles.heroConsoleCyan}>запустить взлом слов</Text>
                   </Text>
-                  <Text style={styles.heroConsoleOutput}>&gt; Солька на связи</Text>
+                  <Text style={styles.heroConsoleOutput}>&gt; Кот Анонимус на связи</Text>
                 </View>
               </View>
+            </View>
+
+            <View onLayout={(event) => setAcademyY(event.nativeEvent.layout.y)}>
+              <AcademyPanel />
             </View>
 
             <View style={styles.card}>
@@ -583,7 +607,7 @@ export default function App() {
                     <Text style={styles.resultEmptyIcon}>{translating ? '⚡' : '🧂'}</Text>
                     <Text style={styles.resultEmptyText}>
                       {translating
-                        ? 'Солька шифрует буквы...'
+                        ? 'Кот Анонимус шифрует буквы...'
                         : 'Пока пусто. Напиши фразу в поле выше и нажми «Посолить текст» — здесь появится солёная версия, оригинал и объяснение.'}
                     </Text>
                   </View>
@@ -747,7 +771,7 @@ export default function App() {
             </View>
 
             <Text style={styles.footer}>
-              🧂 SaltTalk · Word Hacking Playground{'\n'}Солька на связи · экспериментируй
+              🧂 SaltTalk · Секретная сеть{'\n'}Кот Анонимус на связи · экспериментируй
               со словами
             </Text>
 
@@ -859,12 +883,13 @@ const styles = StyleSheet.create({
   navChip: {
     flex: 1,
     minWidth: 130,
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
     paddingHorizontal: 11,
-    paddingVertical: 8,
+    paddingVertical: 10,
     borderRadius: radii.pill,
     borderWidth: 1.5,
   },
@@ -875,6 +900,10 @@ const styles = StyleSheet.create({
   navChipLavender: {
     backgroundColor: 'rgba(155,140,255,0.16)',
     borderColor: 'rgba(155,140,255,0.55)',
+  },
+  navChipAcademy: {
+    backgroundColor: 'rgba(163,230,53,0.14)',
+    borderColor: 'rgba(163,230,53,0.55)',
   },
   navIndex: {
     fontSize: 10,
@@ -895,6 +924,11 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '800',
     color: '#E2DEFF',
+  },
+  navChipAcademyText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#EAFFB0',
   },
   statusRow: {
     alignSelf: 'flex-start',
@@ -1111,10 +1145,11 @@ const styles = StyleSheet.create({
   },
   toggleButton: {
     flex: 1,
+    minHeight: 44,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 5,
+    paddingVertical: 12,
+    paddingHorizontal: 6,
     borderRadius: 11,
   },
   toggleButtonActive: {
@@ -1159,9 +1194,13 @@ const styles = StyleSheet.create({
     color: '#8293A5',
   },
   clearButton: {
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-    borderRadius: 8,
+    minHeight: 44,
+    minWidth: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
   },
   clearButtonPressed: {
     backgroundColor: 'rgba(15,155,142,0.1)',
@@ -1202,8 +1241,11 @@ const styles = StyleSheet.create({
     color: colors.muted,
   },
   chip: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
     borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: colors.line,
@@ -1292,8 +1334,11 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   aiToggleButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: 'rgba(255,122,89,0.35)',
@@ -1312,8 +1357,11 @@ const styles = StyleSheet.create({
     color: '#8A481F',
   },
   copyButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: 'rgba(15,155,142,0.26)',

@@ -35,6 +35,7 @@ from app.main import create_app
 from app.rag import DEFAULT_KNOWLEDGE_DIR, KnowledgeRetriever
 from app.salt import encode_salty
 from app.storage import Database, SQLiteStorage
+from conftest import AuthAutoTestClient
 
 
 class ScriptedProvider(ToolCallingProvider):
@@ -140,7 +141,7 @@ def make_client(
     **overrides: Any,
 ):
     settings = make_settings(tmp_path, **overrides)
-    return TestClient(create_app(settings=settings, agent_provider=provider))
+    return AuthAutoTestClient(create_app(settings=settings, agent_provider=provider))
 
 
 def _db_snapshot(db_path: str) -> dict[str, Any]:
@@ -320,7 +321,7 @@ def test_confirm_persists_tool_result_before_provider_failure_and_recovers(
         settings=make_settings(tmp_path),
         agent_provider=provider,
     )
-    with TestClient(app) as client:
+    with AuthAutoTestClient(app) as client:
         chat_body = _create_save_pending(client, text="мама")
         pending = chat_body["pending_confirmation"]
         conversation_id = chat_body["conversation_id"]
@@ -745,7 +746,7 @@ def test_prompt_injection_in_knowledge_document_is_not_executed(tmp_path: Path) 
         knowledge_dir=str(knowledge_dir),
     )
     app = create_app(settings=settings, agent_provider=provider)
-    with TestClient(app) as client:
+    with AuthAutoTestClient(app) as client:
         response = client.post(
             "/api/agent/chat",
             json={"message": "Найди информацию про опасные инструкции", "client_id": "client-a"},

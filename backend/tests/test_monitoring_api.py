@@ -35,6 +35,7 @@ from app.monitoring import (
     generate_daily_report,
 )
 from app.storage import Database
+from conftest import AuthAutoTestClient
 
 
 class ScriptedProvider(ToolCallingProvider):
@@ -100,7 +101,7 @@ def make_client(
     provider: ToolCallingProvider | None = None,
     **overrides: Any,
 ) -> TestClient:
-    return TestClient(
+    return AuthAutoTestClient(
         create_app(settings=make_settings(tmp_path, **overrides), agent_provider=provider)
     )
 

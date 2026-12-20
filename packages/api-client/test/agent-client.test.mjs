@@ -5,6 +5,7 @@ import {
   createSaltTalkClient,
   DEFAULT_AGENT_TIMEOUT_MS,
   MIN_AGENT_TIMEOUT_MS,
+  SaltTalkAbortError,
   SaltTalkApiError,
 } from '../dist/index.js';
 
@@ -186,4 +187,44 @@ test('agent network failure returns readable error without secrets', async () =>
     () => client.agentChat({ message: 'Привет', client_id: 'client-1' }),
     /Не удалось подключиться к SaltTalk API/,
   );
+});
+
+
+test('agentChat and agentConfirm support AbortSignal cancellation', async () => {
+  const calls = [];
+  const fakeFetch = (url, init) => {
+    calls.push({ url, init });
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  };
+  const client = createSaltTalkClient({
+    baseUrl: 'http://api.test:8000',
+    fetch: fakeFetch,
+  });
+  const controller = new AbortController();
+  const pending = client.agentChat('Привет', { signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.signal.aborted, false);
+  controller.abort();
+  await assert.rejects(
+    () => pending,
+    (error) => error instanceof SaltTalkAbortError && error.name === 'AbortError',
+  );
+  assert.equal(calls[0].init.signal.aborted, true);
+
+  // Уже отменённый сигнал не запускает fetch.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const before = calls.length;
+  await assert.rejects(
+    () =>
+      client.agentConfirm(
+        { confirmation_id: 'token', client_id: 'client-1', approved: true },
+        { signal: preAborted.signal },
+      ),
+    (error) => error instanceof SaltTalkAbortError,
+  );
+  assert.equal(calls.length, before);
 });

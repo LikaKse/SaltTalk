@@ -86,11 +86,62 @@ async def call_model_with_observability(
                 estimated_usage=estimated_usage,
             )
         started = time.perf_counter()
+        provider_call_started = False
+
+        async def _invoke_provider() -> T:
+            nonlocal provider_call_started
+            provider_call_started = True
+            return await call()
+
         try:
             try:
-                result = await asyncio.wait_for(call(), timeout=effective_timeout)
+                result = await asyncio.wait_for(
+                    _invoke_provider(), timeout=effective_timeout
+                )
             except asyncio.TimeoutError as exc:
                 raise AIProviderTimeoutError("AI-провайдер не ответил вовремя.") from exc
+        except asyncio.CancelledError:
+            # Отмена запроса клиентом. Не делаем retry. Если провайдер ещё не вызывался,
+            # резерв освобождается без расхода. Если вызов уже отправлен, а usage не получен,
+            # применяется консервативная политика: ожидаемая стоимость резерва списывается
+            # как неизвестный расход (unknown_cost_calls), чтобы отмена не обходила бюджет.
+            duration = time.perf_counter() - started
+            if telemetry is not None:
+                if provider_call_started:
+                    if reservation_id:
+                        # Идемпотентно закрывает резерв; повторная отмена не спишет дважды.
+                        telemetry.settle_cancelled_budget_reservation(reservation_id)
+                    else:
+                        telemetry.record_cancelled_unknown_cost()
+                elif reservation_id:
+                    telemetry.release_budget_reservation(reservation_id)
+            if telemetry is not None:
+                telemetry.record_model_call(
+                    context,
+                    provider=provider_name,
+                    model=model,
+                    is_mock=is_mock,
+                    duration_seconds=duration,
+                    status="error",
+                    usage=None,
+                    attempt=attempt,
+                    error_type="request_cancelled",
+                    error_stage="model_call",
+                    charge_budget=False,
+                )
+                telemetry.record_error(
+                    context,
+                    stage="model_call",
+                    error_type="request_cancelled",
+                    operation=operation,
+                )
+                telemetry.record_provider_error(
+                    provider=provider_name,
+                    model=model,
+                    is_mock=is_mock,
+                    error_type="request_cancelled",
+                )
+            raise
         except Exception as exc:
             duration = time.perf_counter() - started
             if telemetry is not None and reservation_id:

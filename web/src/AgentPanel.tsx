@@ -135,6 +135,7 @@ export function AgentPanel() {
   const previousMessageCountRef = useRef(0);
   const forceScrollToBottomRef = useRef(false);
   const sendInFlightRef = useRef(false);
+  const lastSubmittedRef = useRef('');
   const isComposingRef = useRef(false);
 
   useEffect(() => {
@@ -210,12 +211,20 @@ export function AgentPanel() {
       return;
     }
     sendInFlightRef.current = true;
+    lastSubmittedRef.current = cleaned;
     forceScrollToBottomRef.current = true;
     setMessage('');
     try {
       await agentSession.sendMessage(cleaned);
     } finally {
       sendInFlightRef.current = false;
+    }
+  }
+
+  function handleStop(): void {
+    const cancelled = agentSession.cancelRequest();
+    if (cancelled && !message.trim() && lastSubmittedRef.current) {
+      setMessage(lastSubmittedRef.current);
     }
   }
 
@@ -351,6 +360,11 @@ export function AgentPanel() {
             {friendlyAgentError(state.error)}
           </p>
         )}
+        {state.notice && (
+          <p className="agent-cancel-notice" role="status">
+            {state.notice}
+          </p>
+        )}
 
         {pending && (
           <div
@@ -473,19 +487,30 @@ export function AgentPanel() {
             </p>
           )}
 
-          <button
-            type="submit"
-            className="primary-button primary-button-agent"
-            disabled={actionsBlocked || !message.trim()}
-          >
-            <span className="primary-button-label">
-              {state.sending && <span className="spinner" aria-hidden="true" />}
-              {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
-            </span>
-            <span className="primary-button-icon" aria-hidden="true">
-              {state.sending ? '' : '→'}
-            </span>
-          </button>
+          <div className="agent-form-actions">
+            <button
+              type="submit"
+              className="primary-button primary-button-agent"
+              disabled={actionsBlocked || !message.trim()}
+            >
+              <span className="primary-button-label">
+                {state.sending && <span className="spinner" aria-hidden="true" />}
+                {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
+              </span>
+              <span className="primary-button-icon" aria-hidden="true">
+                {state.sending ? '' : '→'}
+              </span>
+            </button>
+            {state.sending && (
+              <button
+                type="button"
+                className="agent-stop-button"
+                onClick={handleStop}
+              >
+                Остановить
+              </button>
+            )}
+          </div>
           <p className="shortcut-hint">
             <kbd>Enter</kbd> — отправить · <kbd>Shift</kbd> + <kbd>Enter</kbd> — новая строка
           </p>

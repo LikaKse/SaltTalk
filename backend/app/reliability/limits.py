@@ -151,15 +151,14 @@ class LimitsService:
     def _day(now: float) -> str:
         return datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
 
-    def consume_user_request(
+    def _consume_window(
         self,
-        user_key: str | None,
         *,
-        now: float | None = None,
+        client_key: str,
+        limit: int,
+        window: int,
+        current: float,
     ) -> RateLimitDecision:
-        """Атомарно увеличивает счётчик пользователя в текущем окне."""
-        limit = int(self._settings.user_rate_limit_requests)
-        window = int(self._settings.user_rate_limit_window_seconds)
         if limit <= 0:
             return RateLimitDecision(
                 allowed=True,
@@ -168,9 +167,7 @@ class LimitsService:
                 window_seconds=window,
                 disabled=True,
             )
-        current = float(self._clock() if now is None else now)
         window_start = int(current // window) * window
-        client_key = self._hash_user_key(user_key)
         try:
             with self._db.transaction() as connection:
                 connection.execute(
@@ -211,8 +208,170 @@ class LimitsService:
                     remaining=max(0, limit - count - 1),
                     window_seconds=window,
                 )
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, StorageError) as exc:
             raise ReliabilityError("Ошибка хранилища лимитов.") from exc
+
+    def consume_user_request(
+        self,
+        user_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        """Атомарно увеличивает счётчик пользователя в текущем окне."""
+        return self._consume_window(
+            client_key=self._hash_user_key(user_key),
+            limit=int(self._settings.user_rate_limit_requests),
+            window=int(self._settings.user_rate_limit_window_seconds),
+            current=float(self._clock() if now is None else now),
+        )
+
+    def consume_academy_mutation(
+        self,
+        user_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        """Отдельное окно для изменяющих Academy-запросов (не пересекается с AI)."""
+        raw = (user_key or "anonymous").strip() or "anonymous"
+        client_key = "a:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        return self._consume_window(
+            client_key=client_key,
+            limit=int(self._settings.academy_mutation_rate_limit_requests),
+            window=int(self._settings.academy_mutation_rate_limit_window_seconds),
+            current=float(self._clock() if now is None else now),
+        )
+
+    def _consume_scoped(
+        self,
+        *,
+        namespace: str,
+        raw_key: str | None,
+        limit: int,
+        window: int,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        raw = (raw_key or "unknown").strip() or "unknown"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        return self._consume_window(
+            client_key=f"{namespace}:{digest}",
+            limit=int(limit),
+            window=int(window),
+            current=float(self._clock() if now is None else now),
+        )
+
+    def consume_registration(
+        self,
+        ip_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        """Лимит регистрации по IP до ресурсоёмкой scrypt-операции."""
+        return self._consume_scoped(
+            namespace="reg",
+            raw_key=ip_key,
+            limit=int(self._settings.registration_rate_limit_requests),
+            window=int(self._settings.registration_rate_limit_window_seconds),
+            now=now,
+        )
+
+    def consume_public_request(
+        self,
+        ip_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        """Лимит публичных/неаутентифицированных endpoint по IP."""
+        return self._consume_scoped(
+            namespace="pub",
+            raw_key=ip_key,
+            limit=int(self._settings.public_rate_limit_requests),
+            window=int(self._settings.public_rate_limit_window_seconds),
+            now=now,
+        )
+
+    def consume_auth_attempt(
+        self,
+        ip_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        """Лимит попыток обращения к приватным endpoint до проверки credential."""
+        return self._consume_scoped(
+            namespace="auth",
+            raw_key=ip_key,
+            limit=int(self._settings.auth_rate_limit_requests),
+            window=int(self._settings.auth_rate_limit_window_seconds),
+            now=now,
+        )
+
+    def consume_pvp_ticket_profile(
+        self,
+        client_id: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        return self._consume_scoped(
+            namespace="pvp-ticket-profile",
+            raw_key=client_id,
+            limit=int(self._settings.pvp_ticket_rate_limit_requests),
+            window=int(self._settings.pvp_ticket_rate_limit_window_seconds),
+            now=now,
+        )
+
+    def consume_pvp_ticket_ip(
+        self,
+        ip_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        return self._consume_scoped(
+            namespace="pvp-ticket-ip",
+            raw_key=ip_key,
+            limit=int(self._settings.pvp_ticket_ip_rate_limit_requests),
+            window=int(self._settings.pvp_ticket_rate_limit_window_seconds),
+            now=now,
+        )
+
+    def consume_pvp_room_create(
+        self,
+        client_id: str | None,
+        ip_key: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        window = int(self._settings.pvp_room_rate_limit_window_seconds)
+        profile_decision = self._consume_scoped(
+            namespace="pvp-room-profile",
+            raw_key=client_id,
+            limit=int(self._settings.pvp_room_create_rate_limit_requests),
+            window=window,
+            now=now,
+        )
+        if not profile_decision.allowed:
+            return profile_decision
+        # Общий IP-лимит создания комнат мягче профильного, но ограничивает флуд.
+        ip_limit = max(1, int(self._settings.pvp_room_create_rate_limit_requests) * 4)
+        return self._consume_scoped(
+            namespace="pvp-room-ip",
+            raw_key=ip_key,
+            limit=ip_limit,
+            window=window,
+            now=now,
+        )
+
+    def consume_pvp_ws_connect(
+        self,
+        ip_key: str | None,
+        *,
+        now: float | None = None,
+    ) -> RateLimitDecision:
+        return self._consume_scoped(
+            namespace="pvp-ws",
+            raw_key=ip_key,
+            limit=int(self._settings.pvp_ws_connect_rate_limit_requests),
+            window=int(self._settings.pvp_ws_connect_rate_limit_window_seconds),
+            now=now,
+        )
 
     def get_budget_status(self, *, now: float | None = None) -> BudgetStatus:
         self._ensure_holds_table()
@@ -391,6 +550,58 @@ class LimitsService:
                     """,
                     (current, hold_id),
                 )
+        except sqlite3.Error as exc:
+            raise ReliabilityError("Ошибка хранилища бюджета.") from exc
+
+    def settle_cancelled_reservation(
+        self,
+        hold_id: str | None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Консервативно закрывает резерв отменённого после старта вызова запроса.
+
+        Резерв переводится в committed, его ожидаемая стоимость списывается в spent_cost,
+        а вызов учитывается в unknown_cost_calls: неизвестная стоимость не считается нулевой
+        и не позволяет бесконечно обходить дневной бюджет отменой запросов.
+        Повторный вызов идемпотентен и не списывает дважды.
+        """
+        if not hold_id:
+            return False
+        self._ensure_holds_table()
+        current = float(self._clock() if now is None else now)
+        day = self._day(current)
+        try:
+            with self._db.transaction() as connection:
+                hold = connection.execute(
+                    "SELECT * FROM daily_budget_holds WHERE id = ?",
+                    (hold_id,),
+                ).fetchone()
+                if hold is None or hold["status"] != "reserved":
+                    return False
+                estimated_cost = float(hold["reserved_cost"])
+                currency = str(hold["currency"])
+                cursor = connection.execute(
+                    "UPDATE daily_budget_holds SET status = 'committed', updated_at = ? "
+                    "WHERE id = ? AND status = 'reserved'",
+                    (current, hold_id),
+                )
+                if cursor.rowcount != 1:
+                    return False
+                connection.execute(
+                    """
+                    INSERT INTO daily_budget_usage
+                        (day, currency, spent_cost, known_cost_calls,
+                         unknown_cost_calls, updated_at)
+                    VALUES (?, ?, ?, 0, 1, ?)
+                    ON CONFLICT(day, currency) DO UPDATE SET
+                        spent_cost = spent_cost + excluded.spent_cost,
+                        unknown_cost_calls = unknown_cost_calls + excluded.unknown_cost_calls,
+                        updated_at = excluded.updated_at
+                    """,
+                    (day, currency, estimated_cost, current),
+                )
+                return True
         except sqlite3.Error as exc:
             raise ReliabilityError("Ошибка хранилища бюджета.") from exc
 

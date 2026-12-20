@@ -10,7 +10,9 @@ import type {
 import { api } from './api';
 import { AgentPanel } from './AgentPanel';
 import { copyToClipboard } from './clipboard';
+import { HackerArena } from './HackerArena';
 import { Mascot } from './Mascot';
+import { SecretAcademy } from './SecretAcademy';
 
 const MAX_TEXT_LENGTH = 10_000;
 const MAX_PROMPT_LENGTH = 1_000;
@@ -89,7 +91,32 @@ function translationExplanation(direction: TranslationDirection): string {
     : 'Смысл фразы сохранился: вставки «с» и повтор гласной убраны, текст снова звучит обычно.';
 }
 
+type AppView = 'academy' | 'arena' | 'translator';
+type PlaygroundTarget = 'translator' | 'agent';
+
+function initialView(): AppView {
+  if (typeof window !== 'undefined') {
+    const hash = window.location.hash.replace('#', '');
+    if (hash === 'translator' || hash === 'agent') {
+      return 'translator';
+    }
+    if (hash === 'arena' || hash === 'battle') {
+      return 'arena';
+    }
+  }
+  return 'academy';
+}
+
 export function App() {
+  const [view, setView] = useState<AppView>(() => initialView());
+  const [playgroundTarget, setPlaygroundTarget] = useState<PlaygroundTarget | null>(() => {
+    if (typeof window === 'undefined') {
+      return null;
+    }
+    const hash = window.location.hash.replace('#', '');
+    return hash === 'translator' || hash === 'agent' ? hash : null;
+  });
+
   const [health, setHealth] = useState<HealthState>({ kind: 'loading' });
 
   const [direction, setDirection] = useState<TranslationDirection>('to_salty');
@@ -142,6 +169,56 @@ export function App() {
     },
     [],
   );
+
+  useEffect(() => {
+    if (view !== 'translator' || !playgroundTarget) {
+      return;
+    }
+    const target = playgroundTarget;
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    setPlaygroundTarget(null);
+    return () => window.cancelAnimationFrame(frame);
+  }, [view, playgroundTarget]);
+
+  useEffect(() => {
+    function handleHashChange(): void {
+      const hash = window.location.hash.replace('#', '');
+      if (hash === 'arena' || hash === 'battle') {
+        setView('arena');
+        return;
+      }
+      if (hash === 'academy') {
+        setView('academy');
+        return;
+      }
+      if (hash === 'translator' || hash === 'agent') {
+        setView('translator');
+        setPlaygroundTarget(hash);
+      }
+    }
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  function openArena(): void {
+    setView('arena');
+    window.history.replaceState(null, '', '#arena');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function openAcademy(): void {
+    setView('academy');
+    window.history.replaceState(null, '', '#academy');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function openPlayground(section: PlaygroundTarget): void {
+    setView('translator');
+    setPlaygroundTarget(section);
+    window.history.replaceState(null, '', section === 'agent' ? '#agent' : '#translator');
+  }
 
   function resetTranslationResult(): void {
     setTranslated(null);
@@ -292,6 +369,14 @@ export function App() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('debug') === '1';
 
+  if (view === 'academy') {
+    return <SecretAcademy onOpenArena={openArena} onOpenPlayground={openPlayground} />;
+  }
+
+  if (view === 'arena') {
+    return <HackerArena onOpenAcademy={openAcademy} onOpenPlayground={openPlayground} />;
+  }
+
   return (
     <div className="app">
       <div className="playground-backdrop" aria-hidden="true">
@@ -310,7 +395,7 @@ export function App() {
             </span>
             <span className="brand-copy">
               <span className="brand-name">SaltTalk</span>
-              <span className="brand-subtitle">Word Hacking Playground</span>
+              <span className="brand-subtitle">Секретная сеть</span>
             </span>
           </a>
 
@@ -338,6 +423,26 @@ export function App() {
               </span>
               AI-помощник
             </a>
+            <button
+              type="button"
+              className="nav-chip nav-chip-arena"
+              onClick={openArena}
+            >
+              <span className="nav-cmd" aria-hidden="true">
+                03
+              </span>
+              Хакерская арена
+            </button>
+            <button
+              type="button"
+              className="nav-chip nav-chip-arena"
+              onClick={openAcademy}
+            >
+              <span className="nav-cmd" aria-hidden="true">
+                04
+              </span>
+              Академия
+            </button>
           </nav>
           <span className="console-decor" aria-hidden="true">
             salt@lab:~$ <span className="console-cursor">▌</span>
@@ -347,7 +452,7 @@ export function App() {
         <section className="hero hacker-hero" aria-label="Приветствие">
           <div className="hero-copy">
             <p className="hero-kicker">
-              <span aria-hidden="true">👾</span> Kids Coding Lab
+              <span aria-hidden="true">🛰</span> Секретная сеть
             </p>
             <h2>Привет, юный хакер! 👾</h2>
             <p className="hero-lead">Готов взломать скучные слова?</p>
@@ -367,10 +472,10 @@ export function App() {
               <span />
             </div>
             <p>
-              <span className="console-prompt">salt@lab:~$</span> start hacking words
+              <span className="console-prompt">salt@lab:~$</span> запустить взлом слов
               <span className="console-cursor">▌</span>
             </p>
-            <p className="console-output">&gt; Солька на связи</p>
+            <p className="console-output">&gt; Кот Анонимус на связи</p>
           </div>
         </section>
       </header>
@@ -534,7 +639,7 @@ export function App() {
                   </span>
                   {translating ? (
                     <p>
-                      Солька шифрует буквы<span className="salting-dots">...</span>
+                      Кот Анонимус шифрует буквы<span className="salting-dots">...</span>
                     </p>
                   ) : (
                     <p>
@@ -662,8 +767,8 @@ export function App() {
       </main>
 
       <footer className="footer">
-        <span className="footer-brand">🧂 SaltTalk · Word Hacking Playground</span>
-        <span>Солька на связи · экспериментируй со словами</span>
+        <span className="footer-brand">🧂 SaltTalk · Секретная сеть</span>
+        <span>Кот Анонимус на связи · экспериментируй со словами</span>
       </footer>
 
       {showDevDiagnostics && (

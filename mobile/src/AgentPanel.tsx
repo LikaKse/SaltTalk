@@ -164,6 +164,7 @@ export function AgentPanel() {
   const previousMessageCountRef = useRef(0);
   const forceScrollToBottomRef = useRef(false);
   const sendInFlightRef = useRef(false);
+  const lastSubmittedRef = useRef('');
   const scrollAfterLayoutRef = useRef(false);
   const scrollFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatHeight = Math.min(800, Math.max(500, windowHeight - 24));
@@ -275,12 +276,20 @@ export function AgentPanel() {
       return;
     }
     sendInFlightRef.current = true;
+    lastSubmittedRef.current = cleaned;
     forceScrollToBottomRef.current = true;
     setMessage('');
     try {
       await agentSession.sendMessage(cleaned);
     } finally {
       sendInFlightRef.current = false;
+    }
+  }
+
+  function handleStop(): void {
+    const cancelled = agentSession.cancelRequest();
+    if (cancelled && !message.trim() && lastSubmittedRef.current) {
+      setMessage(lastSubmittedRef.current);
     }
   }
 
@@ -448,6 +457,9 @@ export function AgentPanel() {
         {state.error ? (
           <Text style={styles.errorBox}>{friendlyAgentError(state.error)}</Text>
         ) : null}
+        {state.notice ? (
+          <Text style={styles.cancelNotice}>{state.notice}</Text>
+        ) : null}
 
         {pending ? (
           <View
@@ -613,31 +625,47 @@ export function AgentPanel() {
           </Text>
         ) : null}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Отправить сообщение агенту"
-          accessibilityState={{
-            disabled: actionsBlocked || !message.trim(),
-            busy: state.sending,
-          }}
-          disabled={actionsBlocked || !message.trim()}
-          onPress={() => {
-            void handleSend();
-          }}
-          style={({ pressed }) => [
-            styles.sendButton,
-            (actionsBlocked || !message.trim()) && styles.disabled,
-            pressed && !actionsBlocked && styles.pressed,
-          ]}
-        >
-          <View style={styles.sendLabelRow}>
-            {state.sending ? <ActivityIndicator size="small" color="#ffffff" /> : null}
-            <Text style={styles.sendButtonText}>
-              {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
-            </Text>
-          </View>
-          {!state.sending ? <Text style={styles.sendIcon}>→</Text> : null}
-        </Pressable>
+        <View style={styles.sendActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Отправить сообщение агенту"
+            accessibilityState={{
+              disabled: actionsBlocked || !message.trim(),
+              busy: state.sending,
+            }}
+            disabled={actionsBlocked || !message.trim()}
+            onPress={() => {
+              void handleSend();
+            }}
+            style={({ pressed }) => [
+              styles.sendButton,
+              styles.sendButtonGrow,
+              (actionsBlocked || !message.trim()) && styles.disabled,
+              pressed && !actionsBlocked && styles.pressed,
+            ]}
+          >
+            <View style={styles.sendLabelRow}>
+              {state.sending ? <ActivityIndicator size="small" color="#ffffff" /> : null}
+              <Text style={styles.sendButtonText}>
+                {state.sending ? 'Напарник думает...' : 'Отправить напарнику'}
+              </Text>
+            </View>
+            {!state.sending ? <Text style={styles.sendIcon}>→</Text> : null}
+          </Pressable>
+          {state.sending ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Остановить генерацию ответа"
+              onPress={handleStop}
+              style={({ pressed }) => [
+                styles.stopButton,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.stopButtonText}>Остановить</Text>
+            </Pressable>
+          ) : null}
+        </View>
         <Text style={styles.shortcutHint}>
           Enter — отправить · Shift + Enter — новая строка
         </Text>
@@ -1205,6 +1233,43 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     fontWeight: '800',
+    color: colors.danger,
+  },
+  cancelNotice: {
+    marginBottom: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(107,91,214,0.45)',
+    backgroundColor: '#F3F0FF',
+    color: colors.lavenderDark,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '800',
+  },
+  sendActions: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 8,
+  },
+  sendButtonGrow: {
+    flex: 1,
+  },
+  stopButton: {
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    borderRadius: radii.control,
+    borderWidth: 1.5,
+    borderColor: 'rgba(201,72,45,0.3)',
+    backgroundColor: '#FFF4EF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stopButtonText: {
+    fontSize: 12,
+    fontWeight: '900',
     color: colors.danger,
   },
   sendButton: {

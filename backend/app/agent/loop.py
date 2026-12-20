@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -65,6 +66,13 @@ def _collect_confirmed_source_ids(traces: Sequence[AgentToolTrace]) -> set[str]:
             if isinstance(item, dict) and isinstance(item.get("id"), str):
                 ids.add(item["id"])
     return ids
+
+
+def _raise_if_cancelled() -> None:
+    """Прерывает sync-шаги loop, если клиент уже отменил запрос."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError()
 
 
 def _sanitize_final_citations(
@@ -179,6 +187,7 @@ class AgentRunner:
         last_model: str | None = None
 
         while True:
+            _raise_if_cancelled()
             if model_turns >= self._settings.agent_max_model_turns:
                 return self._limit_outcome("model_turn_limit", traces, model=last_model)
             remaining = deadline - self._clock()
@@ -224,6 +233,7 @@ class AgentRunner:
                 estimated_usage=estimated_usage,
             )
 
+            _raise_if_cancelled()
             if self._clock() >= deadline:
                 return self._limit_outcome("deadline_exceeded", traces, model=last_model)
 
@@ -276,6 +286,7 @@ class AgentRunner:
                     processed.append((prepared_item, outcome_item, pending_item))
 
                 for call in requested_calls:
+                    _raise_if_cancelled()
                     if self._clock() >= deadline:
                         deadline_hit = True
                         break
@@ -378,6 +389,7 @@ class AgentRunner:
                             call_started,
                         )
                         continue
+                    _raise_if_cancelled()
                     try:
                         pending_view = pending_service.create_save_translation_action(
                             client_id=resolved_context.client_id,
@@ -473,6 +485,7 @@ class AgentRunner:
                     return self._limit_outcome("deadline_exceeded", traces, model=last_model)
                 continue
 
+            _raise_if_cancelled()
             final_content = (completion.content or "").strip()
             if not final_content:
                 raise AIProviderError("AI-провайдер вернул пустой ответ.")
